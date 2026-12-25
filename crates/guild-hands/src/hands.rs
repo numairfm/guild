@@ -21,9 +21,16 @@ pub const DEFAULT_HANDS_JPEG_QUALITY: u8 = 75;
 pub const DEFAULT_HANDS_MAX_WIDTH_PX: u32 = 1280;
 pub const DEFAULT_HANDS_CLICK_SETTLE_MS: u64 = 450;
 pub const DEFAULT_HANDS_TYPE_SETTLE_MS: u64 = 200;
+pub const DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS: u64 = 80;
+pub const DEFAULT_HANDS_TYPE_STEP_DELAY_MS: u64 = 25;
 pub const DEFAULT_HANDS_SETTLE_POLL_MS: u64 = 25;
 pub const DEFAULT_HANDS_MAX_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 6.0;
+
+#[cfg(target_os = "macos")]
+const SELECT_ALL_COMBO: &str = "meta+a";
+#[cfg(not(target_os = "macos"))]
+const SELECT_ALL_COMBO: &str = "ctrl+a";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +144,9 @@ pub enum HandsAction {
     },
     Type {
         text: String,
+        point: Option<(f64, f64)>,
+        clear: bool,
+        submit: bool,
     },
     Key {
         combo: String,
@@ -152,6 +162,8 @@ pub struct HandsConfig {
     pub max_width_px: u32,
     pub click_settle_ms: u64,
     pub type_settle_ms: u64,
+    pub type_focus_delay_ms: u64,
+    pub type_step_delay_ms: u64,
     pub settle_poll_ms: u64,
     pub max_wait_ms: u64,
     pub mouse_abort_tolerance_px: f64,
@@ -165,6 +177,8 @@ impl Default for HandsConfig {
             max_width_px: DEFAULT_HANDS_MAX_WIDTH_PX,
             click_settle_ms: DEFAULT_HANDS_CLICK_SETTLE_MS,
             type_settle_ms: DEFAULT_HANDS_TYPE_SETTLE_MS,
+            type_focus_delay_ms: DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS,
+            type_step_delay_ms: DEFAULT_HANDS_TYPE_STEP_DELAY_MS,
             settle_poll_ms: DEFAULT_HANDS_SETTLE_POLL_MS,
             max_wait_ms: DEFAULT_HANDS_MAX_WAIT_MS,
             mouse_abort_tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
@@ -388,16 +402,18 @@ async fn capture_after_settle(
     }
 }
 
-enum PreparedOp {
-    None,
+enum PreparedStep {
     Sleep(Duration),
     Type(String),
-    Action(ResolvedAction),
+    CaptureSettleBaseline,
+    Action {
+        resolved: ResolvedAction,
+        next_cursor: Option<(f64, f64)>,
+    },
 }
 
 struct PreparedAction {
-    op: PreparedOp,
-    next_cursor: Option<(f64, f64)>,
+    steps: Vec<PreparedStep>,
     settle_budget: Duration,
 }
 
@@ -407,13 +423,15 @@ fn prepare_hands_action(
     screen_size: (u32, u32),
     cfg: &HandsConfig,
 ) -> Result<PreparedAction, String> {
-    let prep = |op, next_cursor, settle_budget| PreparedAction {
-        op,
-        next_cursor,
+    let single = |step: PreparedStep, settle_budget: Duration| PreparedAction {
+        steps: vec![step],
         settle_budget,
     };
     match action {
-        HandsAction::Screenshot => Ok(prep(PreparedOp::None, None, Duration::ZERO)),
+        HandsAction::Screenshot => Ok(PreparedAction {
+            steps: Vec::new(),
+            settle_budget: Duration::ZERO,
+        }),
         HandsAction::Crop {
             x,
             y,
@@ -426,39 +444,113 @@ fn prepare_hands_action(
             if width <= 0.0 || height <= 0.0 {
                 return Err("crop width and height must be > 0".into());
             }
-            Ok(prep(PreparedOp::None, None, Duration::ZERO))
+            Ok(PreparedAction {
+                steps: Vec::new(),
+                settle_budget: Duration::ZERO,
+            })
         }
         HandsAction::Wait { ms } => {
             if ms == 0 {
                 return Err("wait ms must be > 0".into());
             }
             let clamped = ms.min(cfg.max_wait_ms.max(1));
-            Ok(prep(
-                PreparedOp::Sleep(Duration::from_millis(clamped)),
-                None,
+            Ok(single(
+                PreparedStep::Sleep(Duration::from_millis(clamped)),
                 Duration::ZERO,
             ))
         }
-        HandsAction::Type { text } => {
-            if text.is_empty() {
+        HandsAction::Type {
+            text,
+            point,
+            clear,
+            submit,
+        } => {
+            if text.is_empty() && !clear {
                 return Err("type text must not be empty".into());
             }
-            Ok(prep(
-                PreparedOp::Type(text),
-                None,
-                Duration::from_millis(cfg.type_settle_ms),
-            ))
+            let mut steps = Vec::new();
+            if let Some((x, y)) = point {
+                let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
+                steps.push(PreparedStep::Action {
+                    resolved: ResolvedAction::Click {
+                        x: sx,
+                        y: sy,
+                        button: ClickButton::Left,
+                        count: 1,
+                    },
+                    next_cursor: Some((sx as f64, sy as f64)),
+                });
+                if cfg.type_focus_delay_ms > 0 {
+                    steps.push(PreparedStep::Sleep(Duration::from_millis(
+                        cfg.type_focus_delay_ms,
+                    )));
+                }
+            }
+            if clear {
+                steps.push(PreparedStep::Action {
+                    resolved: ResolvedAction::Key {
+                        combo: SELECT_ALL_COMBO.to_owned(),
+                    },
+                    next_cursor: None,
+                });
+                if cfg.type_step_delay_ms > 0 {
+                    steps.push(PreparedStep::Sleep(Duration::from_millis(
+                        cfg.type_step_delay_ms,
+                    )));
+                }
+                steps.push(PreparedStep::Action {
+                    resolved: ResolvedAction::Key {
+                        combo: "backspace".to_owned(),
+                    },
+                    next_cursor: None,
+                });
+                if (!text.is_empty() || submit) && cfg.type_step_delay_ms > 0 {
+                    steps.push(PreparedStep::Sleep(Duration::from_millis(
+                        cfg.type_step_delay_ms,
+                    )));
+                }
+            }
+            if !text.is_empty() {
+                steps.push(PreparedStep::Type(text));
+                if submit && cfg.type_step_delay_ms > 0 {
+                    steps.push(PreparedStep::Sleep(Duration::from_millis(
+                        cfg.type_step_delay_ms,
+                    )));
+                }
+            }
+            if submit {
+                steps.push(PreparedStep::Action {
+                    resolved: ResolvedAction::Key {
+                        combo: "enter".to_owned(),
+                    },
+                    next_cursor: None,
+                });
+            }
+            if steps.len() > 1 {
+                steps.insert(steps.len() - 1, PreparedStep::CaptureSettleBaseline);
+            }
+            let settle_budget = if submit {
+                Duration::from_millis(cfg.click_settle_ms)
+            } else {
+                Duration::from_millis(cfg.type_settle_ms)
+            };
+            Ok(PreparedAction {
+                steps,
+                settle_budget,
+            })
         }
         HandsAction::Key { combo } => {
             let trimmed = combo.trim();
             if trimmed.is_empty() {
                 return Err("key combo must not be empty".into());
             }
-            Ok(prep(
-                PreparedOp::Action(ResolvedAction::Key {
-                    combo: trimmed.to_owned(),
-                }),
-                None,
+            Ok(single(
+                PreparedStep::Action {
+                    resolved: ResolvedAction::Key {
+                        combo: trimmed.to_owned(),
+                    },
+                    next_cursor: None,
+                },
                 Duration::from_millis(cfg.click_settle_ms),
             ))
         }
@@ -469,36 +561,42 @@ fn prepare_hands_action(
             count,
         } => {
             let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
-            Ok(prep(
-                PreparedOp::Action(ResolvedAction::Click {
-                    x: sx,
-                    y: sy,
-                    button,
-                    count: count.clamp(1, 3),
-                }),
-                Some((sx as f64, sy as f64)),
+            Ok(single(
+                PreparedStep::Action {
+                    resolved: ResolvedAction::Click {
+                        x: sx,
+                        y: sy,
+                        button,
+                        count: count.clamp(1, 3),
+                    },
+                    next_cursor: Some((sx as f64, sy as f64)),
+                },
                 Duration::from_millis(cfg.click_settle_ms),
             ))
         }
         HandsAction::Move { x, y } => {
             let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
-            Ok(prep(
-                PreparedOp::Action(ResolvedAction::Move { x: sx, y: sy }),
-                Some((sx as f64, sy as f64)),
+            Ok(single(
+                PreparedStep::Action {
+                    resolved: ResolvedAction::Move { x: sx, y: sy },
+                    next_cursor: Some((sx as f64, sy as f64)),
+                },
                 Duration::from_millis(cfg.click_settle_ms),
             ))
         }
         HandsAction::Drag { x1, y1, x2, y2 } => {
             let (sx1, sy1) = scale_image_px(x1, y1, encoded_size, screen_size)?;
             let (sx2, sy2) = scale_image_px(x2, y2, encoded_size, screen_size)?;
-            Ok(prep(
-                PreparedOp::Action(ResolvedAction::Drag {
-                    x1: sx1,
-                    y1: sy1,
-                    x2: sx2,
-                    y2: sy2,
-                }),
-                Some((sx2 as f64, sy2 as f64)),
+            Ok(single(
+                PreparedStep::Action {
+                    resolved: ResolvedAction::Drag {
+                        x1: sx1,
+                        y1: sy1,
+                        x2: sx2,
+                        y2: sy2,
+                    },
+                    next_cursor: Some((sx2 as f64, sy2 as f64)),
+                },
                 Duration::from_millis(cfg.click_settle_ms),
             ))
         }
@@ -506,14 +604,16 @@ fn prepare_hands_action(
             let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
             let dx = dx.clamp(-MAX_SCROLL_TICKS, MAX_SCROLL_TICKS);
             let dy = dy.clamp(-MAX_SCROLL_TICKS, MAX_SCROLL_TICKS);
-            Ok(prep(
-                PreparedOp::Action(ResolvedAction::Scroll {
-                    x: Some(sx),
-                    y: Some(sy),
-                    dx,
-                    dy,
-                }),
-                Some((sx as f64, sy as f64)),
+            Ok(single(
+                PreparedStep::Action {
+                    resolved: ResolvedAction::Scroll {
+                        x: Some(sx),
+                        y: Some(sy),
+                        dx,
+                        dy,
+                    },
+                    next_cursor: Some((sx as f64, sy as f64)),
+                },
                 Duration::from_millis(cfg.click_settle_ms),
             ))
         }
@@ -577,55 +677,90 @@ pub async fn execute_gui_action_with_capture(
     };
 
     let PreparedAction {
-        op,
-        next_cursor,
+        steps,
         settle_budget,
     } = match prepare_hands_action(action, encoded_size, screen_size, cfg) {
         Ok(p) => p,
         Err(msg) => return GuiActionOutcome::failed(msg, false),
     };
 
-    match op {
-        PreparedOp::None => {}
-        PreparedOp::Sleep(dur) => {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
+    let mut settle_baseline: Option<RawFrame> = None;
+
+    for (step_idx, step) in steps.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            state.expected_cursor = None;
+            return cancel_outcome();
+        }
+        if step_idx > 0
+            && let Some(reason) =
+                check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
+        {
+            state.expected_cursor = None;
+            return GuiActionOutcome::aborted_by_user(reason);
+        }
+        match step {
+            PreparedStep::Sleep(dur) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        state.expected_cursor = None;
+                        return cancel_outcome();
+                    }
+                    _ = tokio::time::sleep(dur) => {}
+                }
+            }
+            PreparedStep::CaptureSettleBaseline => {
+                if capture_screenshot && !settle_budget.is_zero() {
+                    let baseline = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            state.expected_cursor = None;
+                            return cancel_outcome();
+                        }
+                        res = backend.capture_frame() => match res {
+                            Ok(f) => f,
+                            Err(err) => {
+                                state.expected_cursor = None;
+                                return GuiActionOutcome::failed(err.to_string(), true);
+                            }
+                        },
+                    };
+                    settle_baseline = Some(baseline);
+                }
+            }
+            PreparedStep::Type(text) => {
+                if let Err(err) = backend.execute_type_chunk(&text, cancel).await {
+                    state.expected_cursor = None;
+                    return if cancel.is_cancelled() {
+                        cancel_outcome()
+                    } else {
+                        GuiActionOutcome::failed(err.to_string(), false)
+                    };
+                }
+                if cancel.is_cancelled() {
                     state.expected_cursor = None;
                     return cancel_outcome();
                 }
-                _ = tokio::time::sleep(dur) => {}
             }
-        }
-        PreparedOp::Type(text) => {
-            if let Err(err) = backend.execute_type_chunk(&text, cancel).await {
-                state.expected_cursor = None;
-                return if cancel.is_cancelled() {
-                    cancel_outcome()
-                } else {
-                    GuiActionOutcome::failed(err.to_string(), false)
-                };
-            }
-            if cancel.is_cancelled() {
-                state.expected_cursor = None;
-                return cancel_outcome();
-            }
-        }
-        PreparedOp::Action(resolved) => {
-            if let Err(err) = backend.execute_action_cancelable(&resolved, cancel).await {
-                state.expected_cursor = None;
-                return if cancel.is_cancelled() {
-                    cancel_outcome()
-                } else {
-                    GuiActionOutcome::failed(err.to_string(), false)
-                };
-            }
-            if cancel.is_cancelled() {
-                state.expected_cursor = None;
-                return cancel_outcome();
-            }
-            if let Some(cursor) = next_cursor {
-                state.expected_cursor = Some(cursor);
+            PreparedStep::Action {
+                resolved,
+                next_cursor,
+            } => {
+                if let Err(err) = backend.execute_action_cancelable(&resolved, cancel).await {
+                    state.expected_cursor = None;
+                    return if cancel.is_cancelled() {
+                        cancel_outcome()
+                    } else {
+                        GuiActionOutcome::failed(err.to_string(), false)
+                    };
+                }
+                if cancel.is_cancelled() {
+                    state.expected_cursor = None;
+                    return cancel_outcome();
+                }
+                if let Some(cursor) = next_cursor {
+                    state.expected_cursor = Some(cursor);
+                }
             }
         }
     }
@@ -662,7 +797,7 @@ pub async fn execute_gui_action_with_capture(
     let frame = match capture_after_settle(
         cancel,
         backend,
-        state.last_frame.as_ref(),
+        settle_baseline.as_ref().or(state.last_frame.as_ref()),
         settle_expected_cursor,
         settle_budget,
         Duration::from_millis(cfg.settle_poll_ms),
@@ -868,6 +1003,8 @@ mod tests {
         HandsConfig {
             click_settle_ms: 0,
             type_settle_ms: 0,
+            type_focus_delay_ms: 0,
+            type_step_delay_ms: 0,
             settle_poll_ms: 10,
             max_wait_ms: 50,
             ..HandsConfig::default()
@@ -1057,6 +1194,9 @@ mod tests {
             &mut state,
             HandsAction::Type {
                 text: String::new(),
+                point: None,
+                clear: false,
+                submit: false,
             },
             &cfg,
         )
@@ -1069,12 +1209,37 @@ mod tests {
             }
         ));
 
+        let bad_submit_empty = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: String::new(),
+                point: Some((10.0, 10.0)),
+                clear: false,
+                submit: true,
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(
+            bad_submit_empty,
+            GuiActionOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(backend.recorded_events().is_empty());
+
         let ok = execute_gui_action(
             &cancel,
             &backend,
             &mut state,
             HandsAction::Type {
                 text: "hello".into(),
+                point: None,
+                clear: false,
+                submit: false,
             },
             &cfg,
         )
@@ -1083,6 +1248,261 @@ mod tests {
         assert_eq!(
             backend.recorded_events(),
             vec![RecordedHandsOp::TypeChunk("hello".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_compound_click_clear_text_submit_runs_in_order_and_updates_cursor() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
+        let mut state = HandsSessionState::default();
+        let cfg = test_cfg();
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: "shortcuts".into(),
+                point: Some((640.0, 360.0)),
+                clear: true,
+                submit: true,
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(out, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((960.0, 540.0)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![
+                RecordedHandsOp::Action(ResolvedAction::Click {
+                    x: 960,
+                    y: 540,
+                    button: ClickButton::Left,
+                    count: 1,
+                }),
+                RecordedHandsOp::Action(ResolvedAction::Key {
+                    combo: SELECT_ALL_COMBO.into(),
+                }),
+                RecordedHandsOp::Action(ResolvedAction::Key {
+                    combo: "backspace".into(),
+                }),
+                RecordedHandsOp::TypeChunk("shortcuts".into()),
+                RecordedHandsOp::Action(ResolvedAction::Key {
+                    combo: "enter".into(),
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_clear_only_allows_empty_text() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
+        let mut state = HandsSessionState::default();
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: String::new(),
+                point: None,
+                clear: true,
+                submit: false,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out, GuiActionOutcome::Ok(_)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![
+                RecordedHandsOp::Action(ResolvedAction::Key {
+                    combo: SELECT_ALL_COMBO.into(),
+                }),
+                RecordedHandsOp::Action(ResolvedAction::Key {
+                    combo: "backspace".into(),
+                }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_compound_aborts_before_typing_on_cancel_or_manual_mouse_move() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1.clone()]);
+        let mut state = HandsSessionState::default();
+        let cfg = HandsConfig {
+            type_focus_delay_ms: 80,
+            ..test_cfg()
+        };
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            cancel_clone.cancel();
+        });
+        let cancelled = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: "never".into(),
+                point: Some((10.0, 10.0)),
+                clear: true,
+                submit: true,
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(
+            cancelled,
+            GuiActionOutcome::AbortedByUser {
+                reason: HandsAbortReason::Cancelled,
+                ..
+            }
+        ));
+        assert_eq!(state.expected_cursor, None);
+        assert_eq!(
+            backend.recorded_events(),
+            vec![RecordedHandsOp::Action(ResolvedAction::Click {
+                x: 10,
+                y: 10,
+                button: ClickButton::Left,
+                count: 1,
+            })]
+        );
+
+        struct MoveAfterClickBackend {
+            events: Arc<Mutex<Vec<RecordedHandsOp>>>,
+            cursor: Arc<Mutex<Option<(f64, f64)>>>,
+            frame: RawFrame,
+        }
+        impl GuiBackend for MoveAfterClickBackend {
+            fn screen_size(&self) -> (u32, u32) {
+                (64, 36)
+            }
+            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+                Box::pin(async move { Ok(self.frame.clone()) })
+            }
+            fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                Box::pin(async move {
+                    match op {
+                        BackendOp::Action(a) => {
+                            self.events.lock().unwrap().push(RecordedHandsOp::Action(a.clone()));
+                            if matches!(a, ResolvedAction::Click { .. }) {
+                                *self.cursor.lock().unwrap() = Some((60.0, 30.0));
+                            }
+                        }
+                        BackendOp::TypeChunk(s) => {
+                            self.events
+                                .lock()
+                                .unwrap()
+                                .push(RecordedHandsOp::TypeChunk(s.to_owned()));
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            fn cursor_pos(&self) -> Option<(f64, f64)> {
+                *self.cursor.lock().unwrap()
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let move_backend = MoveAfterClickBackend {
+            events: events.clone(),
+            cursor: Arc::new(Mutex::new(None)),
+            frame: f1,
+        };
+        let mut state2 = HandsSessionState::default();
+        let moved = execute_gui_action(
+            &CancellationToken::new(),
+            &move_backend,
+            &mut state2,
+            HandsAction::Type {
+                text: "never".into(),
+                point: Some((10.0, 10.0)),
+                clear: true,
+                submit: true,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(
+            moved,
+            GuiActionOutcome::AbortedByUser {
+                reason: HandsAbortReason::ManualMouseMove,
+                ..
+            }
+        ));
+        assert_eq!(state2.expected_cursor, None);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![RecordedHandsOp::Action(ResolvedAction::Click {
+                x: 10,
+                y: 10,
+                button: ClickButton::Left,
+                count: 1,
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_submit_waits_for_post_enter_change_instead_of_exiting_on_typed_frame() {
+        let cancel = CancellationToken::new();
+        let f_before = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
+        let f_typed = RawFrame::solid_rgba(64, 36, [80, 90, 100, 255]);
+        let f_submitted = RawFrame::solid_rgba(64, 36, [200, 210, 220, 255]);
+        let backend = MockGuiHandsBackend::new(
+            (64, 36),
+            vec![
+                f_typed.clone(),
+                f_typed.clone(),
+                f_typed.clone(),
+                f_typed.clone(),
+                f_submitted.clone(),
+                f_submitted.clone(),
+                f_submitted.clone(),
+            ],
+        );
+        let mut state = HandsSessionState {
+            last_frame: Some(f_before),
+            ..HandsSessionState::default()
+        };
+        let cfg = HandsConfig {
+            click_settle_ms: 400,
+            type_settle_ms: 200,
+            type_focus_delay_ms: 0,
+            type_step_delay_ms: 0,
+            settle_poll_ms: 10,
+            ..HandsConfig::default()
+        };
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: "query".into(),
+                point: None,
+                clear: false,
+                submit: true,
+            },
+            &cfg,
+        )
+        .await;
+        let GuiActionOutcome::Ok(res) = out else {
+            panic!("expected Ok, got {out:?}");
+        };
+        assert!(res.changed);
+        assert_eq!(
+            state.last_frame.as_ref().unwrap().rgba[0],
+            f_submitted.rgba[0],
+            "submit must settle until the post-Enter frame arrives instead of returning the typed frame"
         );
     }
 
@@ -1121,6 +1541,9 @@ mod tests {
             &mut state,
             HandsAction::Type {
                 text: "blocked".into(),
+                point: None,
+                clear: false,
+                submit: false,
             },
             &test_cfg(),
         )
@@ -1599,7 +2022,12 @@ mod tests {
             &cancel2,
             &backend2,
             &mut state,
-            HandsAction::Type { text: "hi".into() },
+            HandsAction::Type {
+                text: "hi".into(),
+                point: None,
+                clear: false,
+                submit: false,
+            },
             &test_cfg(),
         )
         .await;
