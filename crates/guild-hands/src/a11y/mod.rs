@@ -485,15 +485,32 @@ pub fn bounds_globally_reliable(
     false
 }
 
+/// Returns true when a window candidate represents a real inspectable app window.
+///
+/// GTK/Firefox/XWayland frames report `showing && visible`. Qt6 Wayland frames
+/// (such as KDE System Settings, Dolphin, and KRunner) often report `enabled`
+/// and `sensitive` without `showing`/`visible`, so titled windows at least
+/// `120x80` are also eligible (while backdrops and empty-title helpers stay excluded).
+pub fn is_candidate_window(c: &RawWindowCandidate) -> bool {
+    if c.screen_bounds.width <= 0
+        || c.screen_bounds.height <= 0
+        || is_backdrop_window(&c.app, &c.title, &c.role)
+    {
+        return false;
+    }
+    if c.showing && c.visible {
+        return true;
+    }
+    !c.title.trim().is_empty()
+        && c.screen_bounds.width >= MIN_ACTIVE_WINDOW_W
+        && c.screen_bounds.height >= MIN_ACTIVE_WINDOW_H
+}
+
 /// Summarizes up to `MAX_VISIBLE_WINDOWS_SUMMARY` distinct visible non-backdrop windows.
 pub fn summarize_visible_windows(candidates: &[RawWindowCandidate]) -> Vec<UiWindowSummary> {
     let mut out: Vec<UiWindowSummary> = Vec::new();
     for c in candidates {
-        if !(c.showing && c.visible)
-            || c.screen_bounds.width <= 0
-            || c.screen_bounds.height <= 0
-            || is_backdrop_window(&c.app, &c.title, &c.role)
-        {
+        if !is_candidate_window(c) {
             continue;
         }
         if let Some(existing) = out
@@ -517,9 +534,9 @@ pub fn summarize_visible_windows(candidates: &[RawWindowCandidate]) -> Vec<UiWin
 
 /// Selects the best target window from OS candidates.
 ///
-/// Requires `showing && visible` and excludes shell/wallpaper backdrops.
-/// When `app_filter` is set, matches case-insensitively against app name or
-/// window title (returning `None` if no visible window matches).
+/// Excludes shell/wallpaper backdrops and hidden untitled helpers. Prefers
+/// `showing && visible` frames, while still allowing titled Qt6 Wayland app
+/// windows (`enabled + sensitive`, >= `120x80`) to be discovered and targeted.
 pub fn select_best_window(
     candidates: &[RawWindowCandidate],
     app_filter: Option<&str>,
@@ -527,13 +544,8 @@ pub fn select_best_window(
     let area = |c: &RawWindowCandidate| -> i64 {
         (c.screen_bounds.width.max(0) as i64) * (c.screen_bounds.height.max(0) as i64)
     };
-    let on_screen = |c: &RawWindowCandidate| {
-        c.showing
-            && c.visible
-            && c.screen_bounds.width > 0
-            && c.screen_bounds.height > 0
-            && !is_backdrop_window(&c.app, &c.title, &c.role)
-    };
+    let on_screen = |c: &RawWindowCandidate| is_candidate_window(c);
+    let shown = |c: &RawWindowCandidate| c.showing && c.visible;
     let substantial = |c: &RawWindowCandidate| {
         c.screen_bounds.width >= MIN_ACTIVE_WINDOW_W
             && c.screen_bounds.height >= MIN_ACTIVE_WINDOW_H
@@ -562,8 +574,22 @@ pub fn select_best_window(
     candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| on_screen(c) && c.active && substantial(c))
+        .filter(|(_, c)| on_screen(c) && shown(c) && c.active && substantial(c))
         .max_by_key(|(_, c)| area(c))
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| on_screen(c) && c.active && substantial(c))
+                .max_by_key(|(_, c)| area(c))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| on_screen(c) && shown(c) && substantial(c))
+                .max_by_key(|(_, c)| area(c))
+        })
         .or_else(|| {
             candidates
                 .iter()
@@ -930,6 +956,24 @@ mod tests {
         let summary = summarize_visible_windows(&candidates);
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].app, "systemsettings");
+
+        // Qt6 Wayland frame without showing/visible is still selectable when titled and >= 120x80,
+        // and an active Qt6 frame beats an inactive showing/visible background window.
+        let qt_candidates = vec![
+            win("plasma-keyboard", "", rect(0, 0, 100, 50), true, false, false),
+            win("orca-ide", "Orca", rect(0, 0, 1920, 1080), false, true, true),
+            win("systemsettings", "System Settings", rect(0, 0, 1024, 700), true, false, false),
+        ];
+        assert_eq!(select_best_window(&qt_candidates, None), Some(2));
+        assert_eq!(select_best_window(&qt_candidates, Some("Settings")), Some(2));
+
+        // When neither is active, showing/visible still beats an inactive Qt6 frame.
+        let inactive_candidates = vec![
+            win("orca-ide", "Orca", rect(0, 0, 1920, 1080), false, true, true),
+            win("krunner", "KRunner", rect(0, 0, 563, 144), false, false, false),
+        ];
+        assert_eq!(select_best_window(&inactive_candidates, None), Some(0));
+        assert_eq!(select_best_window(&inactive_candidates, Some("krunner")), Some(1));
     }
 
     #[test]

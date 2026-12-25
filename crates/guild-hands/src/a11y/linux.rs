@@ -263,7 +263,9 @@ async fn run_snapshot(
                 };
                 let showing = state.contains(State::Showing);
                 let visible = state.contains(State::Visible);
-                if !(showing && visible) {
+                let enabled_sensitive =
+                    state.contains(State::Enabled) && state.contains(State::Sensitive);
+                if !(showing && visible) && !enabled_sensitive {
                     continue;
                 }
                 let active = state.contains(State::Active);
@@ -346,10 +348,11 @@ async fn run_snapshot(
         };
         let state = proxy.get_state().await.ok();
         if depth > 0
+            && best_win.showing
             && let Some(ref st) = state
             && !st.contains(State::Showing)
         {
-            // Prune invisible/off-screen subtrees (inactive tabs, hidden menus).
+            // Prune invisible/off-screen subtrees when the toolkit populates State::Showing.
             continue;
         }
         let role = proxy
