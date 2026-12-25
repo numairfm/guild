@@ -201,10 +201,7 @@ pub fn parse_action(name: &str, args: &Value) -> Result<HandsAction, String> {
                 .as_object()
                 .ok_or_else(|| "type arguments must be a JSON object".to_owned())?;
             for key in obj.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "text" | "x" | "y" | "clear" | "submit" | "screenshot"
-                ) {
+                if !matches!(key.as_str(), "text" | "x" | "y" | "screenshot") {
                     return Err(format!("unknown argument '{key}' for type"));
                 }
             }
@@ -222,21 +219,9 @@ pub fn parse_action(name: &str, args: &Value) -> Result<HandsAction, String> {
                     );
                 }
             };
-            let clear = match obj.get("clear") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return Err("missing or invalid boolean argument 'clear'".to_owned()),
-            };
-            let submit = match obj.get("submit") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return Err("missing or invalid boolean argument 'submit'".to_owned()),
-            };
             Ok(HandsAction::Type {
                 text: req_str(args, "text")?,
                 point,
-                clear,
-                submit,
             })
         }
         "key" => Ok(HandsAction::Key {
@@ -394,15 +379,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "type",
-            "description": "Type text into a field and return the settled screenshot. Optionally pass x and y to click and focus the target field first, clear=true to select all and delete existing text first, and submit=true to press Enter after typing (collapses click, clear, type, and enter into one call).",
+            "description": "Type text into a field and return the settled screenshot. Optionally pass x and y to click and focus the target field first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "Text to type (may be empty only when clear=true)." },
+                    "text": { "type": "string", "description": "Non-empty text to type." },
                     "x": { "type": "number", "description": "Optional X pixel coordinate in the returned screenshot to click before typing (must be paired with y)." },
                     "y": { "type": "number", "description": "Optional Y pixel coordinate in the returned screenshot to click before typing (must be paired with x)." },
-                    "clear": { "type": "boolean", "description": "Select all and delete existing field contents before typing (default false)." },
-                    "submit": { "type": "boolean", "description": "Press Enter after typing (default false)." },
                     "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["text"],
@@ -448,7 +431,6 @@ mod tests {
             click_settle_ms: 0,
             type_settle_ms: 0,
             type_focus_delay_ms: 0,
-            type_step_delay_ms: 0,
             settle_poll_ms: 10,
             ..HandsConfig::default()
         }
@@ -551,41 +533,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_action_type_validates_optional_click_clear_and_submit() {
+    fn parse_action_type_validates_optional_click_point() {
         assert_eq!(
             parse_action("type", &json!({ "text": "hello" })).unwrap(),
             HandsAction::Type {
                 text: "hello".into(),
                 point: None,
-                clear: false,
-                submit: false,
             }
         );
         assert_eq!(
-            parse_action(
-                "type",
-                &json!({ "text": "rust", "x": 120, "y": 45, "clear": true, "submit": true })
-            )
-            .unwrap(),
+            parse_action("type", &json!({ "text": "rust", "x": 120, "y": 45 })).unwrap(),
             HandsAction::Type {
                 text: "rust".into(),
                 point: Some((120.0, 45.0)),
-                clear: true,
-                submit: true,
             }
         );
         assert!(parse_action("type", &json!({ "text": "a", "x": 10 })).is_err());
         assert!(parse_action("type", &json!({ "text": "a", "y": 10 })).is_err());
         assert!(parse_action("type", &json!({ "text": "a", "x": null, "y": 10 })).is_err());
-        assert!(parse_action("type", &json!({ "text": "a", "clear": "true" })).is_err());
-        assert!(parse_action("type", &json!({ "text": "a", "submit": 1 })).is_err());
+        assert!(parse_action("type", &json!({ "text": "a", "clear": true })).is_err());
+        assert!(parse_action("type", &json!({ "text": "a", "submit": true })).is_err());
         assert!(parse_action("type", &json!({ "text": "a", "screenshot": "no" })).is_err());
         assert!(parse_action("type", &json!({ "text": "a", "extra": true })).is_err());
         assert!(parse_action("type", &json!("not an object")).is_err());
     }
 
     #[tokio::test]
-    async fn call_tool_type_compound_executes_and_supports_screenshot_false() {
+    async fn call_tool_type_with_point_executes_and_supports_screenshot_false() {
         use crate::hands::{RecordedHandsOp, ResolvedAction};
 
         let f1 = RawFrame::solid_rgba(64, 36, [10, 10, 10, 255]);
@@ -604,8 +578,6 @@ mod tests {
                 "text": "abc",
                 "x": 20,
                 "y": 15,
-                "clear": true,
-                "submit": true,
                 "screenshot": false
             }),
             &fast_cfg(),
@@ -616,16 +588,18 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(state.expected_cursor, Some((20.0, 15.0)));
-        assert!(matches!(
-            backend.recorded_events().as_slice(),
-            [
-                RecordedHandsOp::Action(ResolvedAction::Click { x: 20, y: 15, .. }),
-                RecordedHandsOp::Action(ResolvedAction::Key { .. }),
-                RecordedHandsOp::Action(ResolvedAction::Key { combo }) ,
-                RecordedHandsOp::TypeChunk(text),
-                RecordedHandsOp::Action(ResolvedAction::Key { combo: submit_key }),
-            ] if combo == "backspace" && text == "abc" && submit_key == "enter"
-        ));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![
+                RecordedHandsOp::Action(ResolvedAction::Click {
+                    x: 20,
+                    y: 15,
+                    button: ClickButton::Left,
+                    count: 1,
+                }),
+                RecordedHandsOp::TypeChunk("abc".into()),
+            ]
+        );
     }
 
     #[tokio::test]

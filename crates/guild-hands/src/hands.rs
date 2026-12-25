@@ -21,16 +21,10 @@ pub const DEFAULT_HANDS_JPEG_QUALITY: u8 = 75;
 pub const DEFAULT_HANDS_MAX_WIDTH_PX: u32 = 1280;
 pub const DEFAULT_HANDS_CLICK_SETTLE_MS: u64 = 450;
 pub const DEFAULT_HANDS_TYPE_SETTLE_MS: u64 = 200;
-pub const DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS: u64 = 80;
-pub const DEFAULT_HANDS_TYPE_STEP_DELAY_MS: u64 = 25;
+pub const DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS: u64 = 120;
 pub const DEFAULT_HANDS_SETTLE_POLL_MS: u64 = 25;
 pub const DEFAULT_HANDS_MAX_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 6.0;
-
-#[cfg(target_os = "macos")]
-const SELECT_ALL_COMBO: &str = "meta+a";
-#[cfg(not(target_os = "macos"))]
-const SELECT_ALL_COMBO: &str = "ctrl+a";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,8 +139,6 @@ pub enum HandsAction {
     Type {
         text: String,
         point: Option<(f64, f64)>,
-        clear: bool,
-        submit: bool,
     },
     Key {
         combo: String,
@@ -163,7 +155,6 @@ pub struct HandsConfig {
     pub click_settle_ms: u64,
     pub type_settle_ms: u64,
     pub type_focus_delay_ms: u64,
-    pub type_step_delay_ms: u64,
     pub settle_poll_ms: u64,
     pub max_wait_ms: u64,
     pub mouse_abort_tolerance_px: f64,
@@ -178,7 +169,6 @@ impl Default for HandsConfig {
             click_settle_ms: DEFAULT_HANDS_CLICK_SETTLE_MS,
             type_settle_ms: DEFAULT_HANDS_TYPE_SETTLE_MS,
             type_focus_delay_ms: DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS,
-            type_step_delay_ms: DEFAULT_HANDS_TYPE_STEP_DELAY_MS,
             settle_poll_ms: DEFAULT_HANDS_SETTLE_POLL_MS,
             max_wait_ms: DEFAULT_HANDS_MAX_WAIT_MS,
             mouse_abort_tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
@@ -459,13 +449,8 @@ fn prepare_hands_action(
                 Duration::ZERO,
             ))
         }
-        HandsAction::Type {
-            text,
-            point,
-            clear,
-            submit,
-        } => {
-            if text.is_empty() && !clear {
+        HandsAction::Type { text, point } => {
+            if text.is_empty() {
                 return Err("type text must not be empty".into());
             }
             let mut steps = Vec::new();
@@ -485,58 +470,12 @@ fn prepare_hands_action(
                         cfg.type_focus_delay_ms,
                     )));
                 }
+                steps.push(PreparedStep::CaptureSettleBaseline);
             }
-            if clear {
-                steps.push(PreparedStep::Action {
-                    resolved: ResolvedAction::Key {
-                        combo: SELECT_ALL_COMBO.to_owned(),
-                    },
-                    next_cursor: None,
-                });
-                if cfg.type_step_delay_ms > 0 {
-                    steps.push(PreparedStep::Sleep(Duration::from_millis(
-                        cfg.type_step_delay_ms,
-                    )));
-                }
-                steps.push(PreparedStep::Action {
-                    resolved: ResolvedAction::Key {
-                        combo: "backspace".to_owned(),
-                    },
-                    next_cursor: None,
-                });
-                if (!text.is_empty() || submit) && cfg.type_step_delay_ms > 0 {
-                    steps.push(PreparedStep::Sleep(Duration::from_millis(
-                        cfg.type_step_delay_ms,
-                    )));
-                }
-            }
-            if !text.is_empty() {
-                steps.push(PreparedStep::Type(text));
-                if submit && cfg.type_step_delay_ms > 0 {
-                    steps.push(PreparedStep::Sleep(Duration::from_millis(
-                        cfg.type_step_delay_ms,
-                    )));
-                }
-            }
-            if submit {
-                steps.push(PreparedStep::Action {
-                    resolved: ResolvedAction::Key {
-                        combo: "enter".to_owned(),
-                    },
-                    next_cursor: None,
-                });
-            }
-            if steps.len() > 1 {
-                steps.insert(steps.len() - 1, PreparedStep::CaptureSettleBaseline);
-            }
-            let settle_budget = if submit {
-                Duration::from_millis(cfg.click_settle_ms)
-            } else {
-                Duration::from_millis(cfg.type_settle_ms)
-            };
+            steps.push(PreparedStep::Type(text));
             Ok(PreparedAction {
                 steps,
-                settle_budget,
+                settle_budget: Duration::from_millis(cfg.type_settle_ms),
             })
         }
         HandsAction::Key { combo } => {
@@ -1004,7 +943,6 @@ mod tests {
             click_settle_ms: 0,
             type_settle_ms: 0,
             type_focus_delay_ms: 0,
-            type_step_delay_ms: 0,
             settle_poll_ms: 10,
             max_wait_ms: 50,
             ..HandsConfig::default()
@@ -1195,8 +1133,6 @@ mod tests {
             HandsAction::Type {
                 text: String::new(),
                 point: None,
-                clear: false,
-                submit: false,
             },
             &cfg,
         )
@@ -1209,21 +1145,19 @@ mod tests {
             }
         ));
 
-        let bad_submit_empty = execute_gui_action(
+        let bad_with_point = execute_gui_action(
             &cancel,
             &backend,
             &mut state,
             HandsAction::Type {
                 text: String::new(),
                 point: Some((10.0, 10.0)),
-                clear: false,
-                submit: true,
             },
             &cfg,
         )
         .await;
         assert!(matches!(
-            bad_submit_empty,
+            bad_with_point,
             GuiActionOutcome::Failed {
                 retryable: false,
                 ..
@@ -1238,8 +1172,6 @@ mod tests {
             HandsAction::Type {
                 text: "hello".into(),
                 point: None,
-                clear: false,
-                submit: false,
             },
             &cfg,
         )
@@ -1252,7 +1184,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn type_compound_click_clear_text_submit_runs_in_order_and_updates_cursor() {
+    async fn type_with_point_clicks_then_types_and_updates_cursor() {
         let cancel = CancellationToken::new();
         let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
         let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
@@ -1266,8 +1198,6 @@ mod tests {
             HandsAction::Type {
                 text: "shortcuts".into(),
                 point: Some((640.0, 360.0)),
-                clear: true,
-                submit: true,
             },
             &cfg,
         )
@@ -1283,62 +1213,19 @@ mod tests {
                     button: ClickButton::Left,
                     count: 1,
                 }),
-                RecordedHandsOp::Action(ResolvedAction::Key {
-                    combo: SELECT_ALL_COMBO.into(),
-                }),
-                RecordedHandsOp::Action(ResolvedAction::Key {
-                    combo: "backspace".into(),
-                }),
                 RecordedHandsOp::TypeChunk("shortcuts".into()),
-                RecordedHandsOp::Action(ResolvedAction::Key {
-                    combo: "enter".into(),
-                }),
             ]
         );
     }
 
     #[tokio::test]
-    async fn type_clear_only_allows_empty_text() {
-        let cancel = CancellationToken::new();
-        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
-        let mut state = HandsSessionState::default();
-
-        let out = execute_gui_action(
-            &cancel,
-            &backend,
-            &mut state,
-            HandsAction::Type {
-                text: String::new(),
-                point: None,
-                clear: true,
-                submit: false,
-            },
-            &test_cfg(),
-        )
-        .await;
-        assert!(matches!(out, GuiActionOutcome::Ok(_)));
-        assert_eq!(
-            backend.recorded_events(),
-            vec![
-                RecordedHandsOp::Action(ResolvedAction::Key {
-                    combo: SELECT_ALL_COMBO.into(),
-                }),
-                RecordedHandsOp::Action(ResolvedAction::Key {
-                    combo: "backspace".into(),
-                }),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn type_compound_aborts_before_typing_on_cancel_or_manual_mouse_move() {
+    async fn type_with_point_aborts_before_typing_on_cancel_or_manual_mouse_move() {
         let cancel = CancellationToken::new();
         let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
         let backend = MockGuiHandsBackend::new((64, 36), vec![f1.clone()]);
         let mut state = HandsSessionState::default();
         let cfg = HandsConfig {
-            type_focus_delay_ms: 80,
+            type_focus_delay_ms: 120,
             ..test_cfg()
         };
         let cancel_clone = cancel.clone();
@@ -1353,8 +1240,6 @@ mod tests {
             HandsAction::Type {
                 text: "never".into(),
                 point: Some((10.0, 10.0)),
-                clear: true,
-                submit: true,
             },
             &cfg,
         )
@@ -1426,8 +1311,6 @@ mod tests {
             HandsAction::Type {
                 text: "never".into(),
                 point: Some((10.0, 10.0)),
-                clear: true,
-                submit: true,
             },
             &test_cfg(),
         )
@@ -1452,21 +1335,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn type_submit_waits_for_post_enter_change_instead_of_exiting_on_typed_frame() {
+    async fn type_with_point_waits_for_typed_frame_instead_of_exiting_on_click_frame() {
         let cancel = CancellationToken::new();
         let f_before = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
-        let f_typed = RawFrame::solid_rgba(64, 36, [80, 90, 100, 255]);
-        let f_submitted = RawFrame::solid_rgba(64, 36, [200, 210, 220, 255]);
+        let f_clicked = RawFrame::solid_rgba(64, 36, [80, 90, 100, 255]);
+        let f_typed = RawFrame::solid_rgba(64, 36, [200, 210, 220, 255]);
         let backend = MockGuiHandsBackend::new(
             (64, 36),
             vec![
+                f_clicked.clone(),
+                f_clicked.clone(),
+                f_clicked.clone(),
+                f_clicked.clone(),
                 f_typed.clone(),
                 f_typed.clone(),
                 f_typed.clone(),
-                f_typed.clone(),
-                f_submitted.clone(),
-                f_submitted.clone(),
-                f_submitted.clone(),
             ],
         );
         let mut state = HandsSessionState {
@@ -1477,7 +1360,6 @@ mod tests {
             click_settle_ms: 400,
             type_settle_ms: 200,
             type_focus_delay_ms: 0,
-            type_step_delay_ms: 0,
             settle_poll_ms: 10,
             ..HandsConfig::default()
         };
@@ -1488,9 +1370,7 @@ mod tests {
             &mut state,
             HandsAction::Type {
                 text: "query".into(),
-                point: None,
-                clear: false,
-                submit: true,
+                point: Some((10.0, 10.0)),
             },
             &cfg,
         )
@@ -1501,8 +1381,8 @@ mod tests {
         assert!(res.changed);
         assert_eq!(
             state.last_frame.as_ref().unwrap().rgba[0],
-            f_submitted.rgba[0],
-            "submit must settle until the post-Enter frame arrives instead of returning the typed frame"
+            f_typed.rgba[0],
+            "click+type must settle until the typed frame arrives instead of returning the post-click frame"
         );
     }
 
@@ -1542,8 +1422,6 @@ mod tests {
             HandsAction::Type {
                 text: "blocked".into(),
                 point: None,
-                clear: false,
-                submit: false,
             },
             &test_cfg(),
         )
@@ -2025,8 +1903,6 @@ mod tests {
             HandsAction::Type {
                 text: "hi".into(),
                 point: None,
-                clear: false,
-                submit: false,
             },
             &test_cfg(),
         )
