@@ -1188,6 +1188,11 @@ fn parse_key_combo(combo: &str) -> Result<(Vec<i32>, i32), GuiBackendError> {
             GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
         })?,
     };
+    if mods.contains(&0xffe3) && mods.contains(&0xffe9) && (0xffbe..=0xffc9).contains(&key) {
+        return Err(GuiBackendError::Input(format!(
+            "blocked virtual-terminal switch combo '{combo}'"
+        )));
+    }
     Ok((mods, key))
 }
 
@@ -1936,6 +1941,11 @@ mod tests {
                 (0xffe3, KeyState::Released),
             ]
         );
+        assert!(parse_key_combo("ctrl+alt+f3").is_err());
+        assert!(parse_key_combo("alt+control+F12").is_err());
+        assert!(parse_key_combo("ctrl+alt+f1").is_err());
+        assert!(parse_key_combo("meta+3").is_ok());
+        assert!(parse_key_combo("ctrl+f3").is_ok());
     }
 
     #[test]

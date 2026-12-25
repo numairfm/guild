@@ -227,12 +227,20 @@ fn format_outcome(outcome: GuiActionOutcome) -> Value {
             if let Some(crop) = res.crop_region {
                 meta["crop_region"] = serde_json::to_value(crop).unwrap_or(Value::Null);
             }
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string(&meta).unwrap_or_default(),
+            })];
+            if !res.image_base64.is_empty() {
+                content.push(json!({
+                    "type": "image",
+                    "data": res.image_base64,
+                    "mimeType": res.mime_type,
+                }));
+            }
             json!({
                 "isError": false,
-                "content": [
-                    { "type": "text", "text": serde_json::to_string(&meta).unwrap_or_default() },
-                    { "type": "image", "data": res.image_base64, "mimeType": res.mime_type }
-                ]
+                "content": content,
             })
         }
         other => {

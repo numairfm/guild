@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hands::{
     ClickButton, GuiActionOutcome, GuiBackend, HandsAction, HandsConfig, HandsSessionState,
-    execute_gui_action,
+    execute_gui_action_with_capture,
 };
 
 fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
@@ -118,7 +118,11 @@ pub async fn call_tool(
         Ok(a) => a,
         Err(msg) => return GuiActionOutcome::failed(msg, false),
     };
-    execute_gui_action(cancel, backend, state, action, cfg).await
+    let capture_screenshot = args
+        .get("screenshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    execute_gui_action_with_capture(cancel, backend, state, action, cfg, capture_screenshot).await
 }
 
 /// Canonical MCP-compatible tool definitions shared by `guild-mcp` and embedded hosts.
@@ -157,7 +161,8 @@ pub fn tool_definitions() -> Value {
                     "x": { "type": "number", "description": "X pixel coordinate in the returned screenshot." },
                     "y": { "type": "number", "description": "Y pixel coordinate in the returned screenshot." },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left)." },
-                    "count": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1, 2, or 3; default 1)." }
+                    "count": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1, 2, or 3; default 1)." },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["x", "y"],
                 "additionalProperties": false
@@ -170,7 +175,8 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "x": { "type": "number" },
-                    "y": { "type": "number" }
+                    "y": { "type": "number" },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["x", "y"],
                 "additionalProperties": false
@@ -185,7 +191,8 @@ pub fn tool_definitions() -> Value {
                     "x1": { "type": "number" },
                     "y1": { "type": "number" },
                     "x2": { "type": "number" },
-                    "y2": { "type": "number" }
+                    "y2": { "type": "number" },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["x1", "y1", "x2", "y2"],
                 "additionalProperties": false
@@ -200,7 +207,8 @@ pub fn tool_definitions() -> Value {
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "dx": { "type": "integer" },
-                    "dy": { "type": "integer" }
+                    "dy": { "type": "integer" },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["x", "y"],
                 "additionalProperties": false
@@ -212,7 +220,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string" }
+                    "text": { "type": "string" },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -224,7 +233,8 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "combo": { "type": "string" }
+                    "combo": { "type": "string" },
+                    "screenshot": { "type": "boolean", "description": "Return a settled screenshot after this action (default true). Set false only when sending multiple actions together and taking a screenshot or crop at the end." }
                 },
                 "required": ["combo"],
                 "additionalProperties": false
@@ -394,5 +404,130 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn call_tool_screenshot_false_skips_capture_and_preserves_last_frame() {
+        let f1 = RawFrame::solid_rgba(64, 36, [10, 10, 10, 255]);
+        let f2 = RawFrame::solid_rgba(64, 36, [200, 100, 50, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1.clone(), f2]);
+        let mut state = HandsSessionState::default();
+        let cancel = CancellationToken::new();
+
+        let _ = call_tool(&cancel, &backend, &mut state, "screenshot", &json!({}), &fast_cfg()).await;
+        let last_id = state.last_frame.as_ref().unwrap().frame_id;
+        let out = call_tool(
+            &cancel,
+            &backend,
+            &mut state,
+            "click",
+            &json!({ "x": 10, "y": 20, "screenshot": false }),
+            &fast_cfg(),
+        )
+        .await;
+        match out {
+            GuiActionOutcome::Ok(res) => {
+                assert!(res.image_base64.is_empty());
+                assert_eq!(res.frame_id, last_id);
+                assert!(!res.changed);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(state.last_frame.as_ref().unwrap().frame_id, last_id);
+        assert!(state.expected_cursor.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "1080p benchmark; run with --ignored --nocapture"]
+    async fn eval_screenshot_false_vs_true_eight_clicks_1080p() {
+        use std::time::Instant;
+        let cfg = HandsConfig::default(); // real 450ms settle budget, 50ms poll, 1280px max width, q75 JPEG
+        let f1 = RawFrame::solid_rgba(1920, 1080, [20, 30, 40, 255]);
+        let f2 = RawFrame::solid_rgba(1920, 1080, [200, 120, 60, 255]);
+        let cancel = CancellationToken::new();
+
+        let mut true_ms = Vec::new();
+        let mut false_ms = Vec::new();
+        let mut true_bytes = 0usize;
+        let mut false_bytes = 0usize;
+
+        for trial in 0..7 {
+            let run_true = async {
+                let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1.clone(), f2.clone()]);
+                let mut state = HandsSessionState::default();
+                let _ = call_tool(&cancel, &backend, &mut state, "screenshot", &json!({}), &cfg).await;
+                let mut bytes = 0usize;
+                let t0 = Instant::now();
+                for i in 0..8 {
+                    let out = call_tool(
+                        &cancel,
+                        &backend,
+                        &mut state,
+                        "click",
+                        &json!({ "x": 100 + i * 20, "y": 200, "screenshot": true }),
+                        &cfg,
+                    )
+                    .await;
+                    if let GuiActionOutcome::Ok(r) = out {
+                        bytes += r.image_base64.len();
+                    }
+                }
+                (t0.elapsed().as_secs_f64() * 1000.0, bytes)
+            };
+            let run_false = async {
+                let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1.clone(), f2.clone()]);
+                let mut state = HandsSessionState::default();
+                let _ = call_tool(&cancel, &backend, &mut state, "screenshot", &json!({}), &cfg).await;
+                let mut bytes = 0usize;
+                let t0 = Instant::now();
+                for i in 0..8 {
+                    let out = call_tool(
+                        &cancel,
+                        &backend,
+                        &mut state,
+                        "click",
+                        &json!({ "x": 100 + i * 20, "y": 200, "screenshot": i == 7 }),
+                        &cfg,
+                    )
+                    .await;
+                    if let GuiActionOutcome::Ok(r) = out {
+                        bytes += r.image_base64.len();
+                    }
+                }
+                (t0.elapsed().as_secs_f64() * 1000.0, bytes)
+            };
+
+            if trial % 2 == 0 {
+                let (tm, tb) = run_true.await;
+                let (fm, fb) = run_false.await;
+                true_ms.push(tm);
+                false_ms.push(fm);
+                true_bytes = tb;
+                false_bytes = fb;
+            } else {
+                let (fm, fb) = run_false.await;
+                let (tm, tb) = run_true.await;
+                true_ms.push(tm);
+                false_ms.push(fm);
+                true_bytes = tb;
+                false_bytes = fb;
+            }
+        }
+        true_ms.sort_by(|a, b| a.total_cmp(b));
+        false_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "EVAL_8_CLICKS_1080P: screenshot=true median={:.1}ms (range {:.1}-{:.1}ms) base64={}B | screenshot=false+last median={:.1}ms (range {:.1}-{:.1}ms) base64={}B | speedup={:.1}x payload_reduction={:.1}%",
+            true_ms[3],
+            true_ms[0],
+            true_ms[6],
+            true_bytes,
+            false_ms[3],
+            false_ms[0],
+            false_ms[6],
+            false_bytes,
+            true_ms[3] / false_ms[3].max(0.01),
+            (1.0 - (false_bytes as f64 / true_bytes as f64)) * 100.0
+        );
+        assert!(false_ms[3] < true_ms[3]);
     }
 }

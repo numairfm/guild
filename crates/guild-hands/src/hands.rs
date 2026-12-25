@@ -530,6 +530,20 @@ pub async fn execute_gui_action(
     action: HandsAction,
     cfg: &HandsConfig,
 ) -> GuiActionOutcome {
+    execute_gui_action_with_capture(cancel, backend, state, action, cfg, true).await
+}
+
+/// Executes a single atomic desktop action, optionally skipping settle capture
+/// and JPEG encoding when `capture_screenshot` is `false` (ignored for
+/// read-only `Screenshot` and `Crop` actions).
+pub async fn execute_gui_action_with_capture(
+    cancel: &CancellationToken,
+    backend: &dyn GuiBackend,
+    state: &mut HandsSessionState,
+    action: HandsAction,
+    cfg: &HandsConfig,
+    capture_screenshot: bool,
+) -> GuiActionOutcome {
     let started = Instant::now();
     let screen_size = backend.screen_size();
     let encoded_size = state
@@ -614,6 +628,30 @@ pub async fn execute_gui_action(
                 state.expected_cursor = Some(cursor);
             }
         }
+    }
+
+    if !capture_screenshot && !is_read_only {
+        let (frame_id, width, height) = state
+            .last_frame
+            .as_ref()
+            .map(|f| {
+                let (w, h) = encoded_dims_for((f.width, f.height), cfg.max_width_px);
+                (f.frame_id, w, h)
+            })
+            .unwrap_or((0, encoded_size.0, encoded_size.1));
+        return GuiActionOutcome::Ok(GuiActionResult {
+            frame_id,
+            width,
+            height,
+            screen_width: screen_size.0,
+            screen_height: screen_size.1,
+            changed: false,
+            changed_pct: 0.0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            image_base64: String::new(),
+            mime_type: "image/jpeg".to_owned(),
+            crop_region: None,
+        });
     }
 
     let settle_expected_cursor = if is_read_only {
