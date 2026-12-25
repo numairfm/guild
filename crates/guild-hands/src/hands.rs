@@ -575,28 +575,17 @@ async fn run_prepared_op(
     Ok(())
 }
 
-struct CaptureOpts {
-    screen_size: (u32, u32),
-    started: Instant,
-    is_read_only: bool,
-    settle_budget: Duration,
-    crop_request: Option<(f64, f64, f64, f64)>,
-}
-
 async fn capture_and_encode_outcome(
     cancel: &CancellationToken,
     backend: &dyn GuiBackend,
     state: &mut HandsSessionState,
     cfg: &HandsConfig,
-    opts: CaptureOpts,
+    screen_size: (u32, u32),
+    started: Instant,
+    is_read_only: bool,
+    settle_budget: Duration,
+    crop_request: Option<(f64, f64, f64, f64)>,
 ) -> GuiActionOutcome {
-    let CaptureOpts {
-        screen_size,
-        started,
-        is_read_only,
-        settle_budget,
-        crop_request,
-    } = opts;
     let settle_expected_cursor = if is_read_only {
         None
     } else {
@@ -765,13 +754,11 @@ pub async fn execute_gui_action(
         backend,
         state,
         cfg,
-        CaptureOpts {
-            screen_size,
-            started,
-            is_read_only,
-            settle_budget,
-            crop_request,
-        },
+        screen_size,
+        started,
+        is_read_only,
+        settle_budget,
+        crop_request,
     )
     .await
 }
@@ -847,13 +834,11 @@ pub async fn execute_gui_steps(
         backend,
         state,
         cfg,
-        CaptureOpts {
-            screen_size,
-            started,
-            is_read_only: false,
-            settle_budget: last_settle_budget,
-            crop_request: None,
-        },
+        screen_size,
+        started,
+        false,
+        last_settle_budget,
+        None,
     )
     .await
 }
@@ -1731,7 +1716,7 @@ mod tests {
             GuiActionOutcome::Ok(res) => assert!(res.changed),
             other => panic!("expected Ok, got {other:?}"),
         }
-        assert_eq!(backend.recorded_events().len(), 3);
+        assert_eq!(backend.recorded_ops().len(), 3);
     }
 
     #[tokio::test]
@@ -1760,7 +1745,7 @@ mod tests {
         )
         .await;
         assert!(matches!(invalid, GuiActionOutcome::Failed { retryable: false, .. }));
-        assert!(backend.recorded_events().is_empty());
+        assert!(backend.recorded_ops().is_empty());
     }
 
     #[tokio::test]
