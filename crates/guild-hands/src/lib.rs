@@ -17,7 +17,8 @@ pub use diff::{
 pub use hands::{
     BackendOp, ClickButton, CropRegion, GuiActionOutcome, GuiActionResult, GuiBackend,
     GuiBackendError, HandsAbortReason, HandsAction, HandsConfig, HandsSessionState,
-    MockGuiHandsBackend, RecordedHandsOp, ResolvedAction, execute_gui_action,
+    MAX_RUN_STEPS, MockGuiHandsBackend, RecordedHandsOp, ResolvedAction, execute_gui_action,
+    execute_gui_steps,
 };
 pub use tools::{call_tool, parse_action, tool_definitions};
 pub use wayland::WaylandPortalBackend;

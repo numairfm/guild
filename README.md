@@ -46,9 +46,9 @@ let cancel = CancellationToken::new();
 let outcome = call_tool(&cancel, &backend, &mut state, name, &args, &HandsConfig::default()).await;
 ```
 
-## Included tools (9)
+## Included tools (10)
 
-`screenshot`, `crop`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`.
+`screenshot`, `crop`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`, `run_steps`.
 
 Every action waits for screen animations to settle (`stable_anchor`) and returns the fresh JPEG frame alongside `frame_id`, `changed`, `changed_pct`, `screen_width`, `screen_height`, and `elapsed_ms`.
 
