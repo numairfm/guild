@@ -499,7 +499,7 @@ mod tests {
             GuiActionOutcome::Ok(ok) => assert!(ok.changed),
             other => panic!("expected Ok, got {other:?}"),
         }
-        assert_eq!(backend.recorded_ops().len(), 3);
+        assert_eq!(backend.recorded_events().len(), 3);
     }
 
     #[tokio::test]
@@ -548,6 +548,6 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
-        assert!(backend.recorded_ops().is_empty());
+        assert!(backend.recorded_events().is_empty());
     }
 }
