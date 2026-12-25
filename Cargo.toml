@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/guild-hands",
+    "crates/guild-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/numairfm/guild"
+
+[workspace.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["remote_desktop", "screencast", "async-io"] }
+base64 = "0.22.1"
+futures-util = "0.3"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+libspa = "0.10.1"
+pipewire = "0.10.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

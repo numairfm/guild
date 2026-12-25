@@ -1,0 +1,19 @@
+[package]
+name = "guild-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin stdio MCP server wrapping guild-hands for desktop control on Linux Wayland."
+
+[[bin]]
+name = "guild-mcp"
+path = "src/main.rs"
+
+[dependencies]
+guild-hands = { path = "../guild-hands" }
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

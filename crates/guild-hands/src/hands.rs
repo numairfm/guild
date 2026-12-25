@@ -1,0 +1,1574 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::BoxFuture;
+use crate::coords::{CoordTarget, resolve_point};
+use crate::diff::{
+    FrameDiffConfig, RawFrame, crop_frame, encode_crop_frame, encode_frame, frame_diff_ratio,
+    frames_changed,
+};
+
+pub const MIN_CROP_PX: u32 = 16;
+pub const MAX_CROP_UPSCALE: u32 = 3;
+pub const MAX_SCROLL_TICKS: i32 = 50;
+
+pub const DEFAULT_HANDS_JPEG_QUALITY: u8 = 75;
+pub const DEFAULT_HANDS_MAX_WIDTH_PX: u32 = 1280;
+pub const DEFAULT_HANDS_CLICK_SETTLE_MS: u64 = 450;
+pub const DEFAULT_HANDS_TYPE_SETTLE_MS: u64 = 200;
+pub const DEFAULT_HANDS_SETTLE_POLL_MS: u64 = 50;
+pub const DEFAULT_HANDS_MAX_WAIT_MS: u64 = 10_000;
+pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 6.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedAction {
+    Click {
+        x: i32,
+        y: i32,
+        button: ClickButton,
+        count: u8,
+    },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+    Key {
+        combo: String,
+    },
+    Scroll {
+        x: Option<i32>,
+        y: Option<i32>,
+        dx: i32,
+        dy: i32,
+    },
+    Wait {
+        ms: u64,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GuiBackendError {
+    #[error("capture error: {0}")]
+    Capture(String),
+    #[error("input error: {0}")]
+    Input(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BackendOp<'a> {
+    Action(&'a ResolvedAction),
+    TypeChunk(&'a str),
+}
+
+pub trait GuiBackend: Send + Sync {
+    fn screen_size(&self) -> (u32, u32);
+    fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>>;
+    fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>>;
+    fn execute_type_chunk<'a>(
+        &'a self,
+        chunk: &'a str,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+        self.execute(BackendOp::TypeChunk(chunk))
+    }
+    fn execute_action_cancelable<'a>(
+        &'a self,
+        action: &'a ResolvedAction,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+        self.execute(BackendOp::Action(action))
+    }
+    fn cursor_pos(&self) -> Option<(f64, f64)> {
+        None
+    }
+}
+
+/// One atomic desktop action invoked directly by a Pi worker tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandsAction {
+    Screenshot,
+    Crop {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    Click {
+        x: f64,
+        y: f64,
+        button: ClickButton,
+        count: u8,
+    },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Drag {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        combo: String,
+    },
+    Wait {
+        ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandsConfig {
+    pub jpeg_quality: u8,
+    pub max_width_px: u32,
+    pub click_settle_ms: u64,
+    pub type_settle_ms: u64,
+    pub settle_poll_ms: u64,
+    pub max_wait_ms: u64,
+    pub mouse_abort_tolerance_px: f64,
+    pub diff: FrameDiffConfig,
+}
+
+impl Default for HandsConfig {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: DEFAULT_HANDS_JPEG_QUALITY,
+            max_width_px: DEFAULT_HANDS_MAX_WIDTH_PX,
+            click_settle_ms: DEFAULT_HANDS_CLICK_SETTLE_MS,
+            type_settle_ms: DEFAULT_HANDS_TYPE_SETTLE_MS,
+            settle_poll_ms: DEFAULT_HANDS_SETTLE_POLL_MS,
+            max_wait_ms: DEFAULT_HANDS_MAX_WAIT_MS,
+            mouse_abort_tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
+            diff: FrameDiffConfig::default(),
+        }
+    }
+}
+
+/// Per-backend desktop state persisted across atomic calls for one worker.
+#[derive(Debug, Default)]
+pub struct HandsSessionState {
+    pub last_frame: Option<RawFrame>,
+    pub expected_cursor: Option<(f64, f64)>,
+    pub last_holder_worker_id: Option<String>,
+}
+
+impl HandsSessionState {
+    /// Clears cached frame and cursor state when a different worker acquires the hands.
+    pub fn prepare_for_holder(&mut self, worker_id: &str) {
+        if self.last_holder_worker_id.as_deref() != Some(worker_id) {
+            self.last_frame = None;
+            self.expected_cursor = None;
+            self.last_holder_worker_id = Some(worker_id.to_owned());
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Encoded full-screen region returned by a stateless `crop` inspection call.
+/// Pointer coordinates remain full-screen `(full_width x full_height)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CropRegion {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub full_width: u32,
+    pub full_height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuiActionResult {
+    pub frame_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub changed: bool,
+    pub changed_pct: f64,
+    pub elapsed_ms: u64,
+    /// Raw standard base64 JPEG bytes (without any `data:...;base64,` prefix).
+    pub image_base64: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_region: Option<CropRegion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandsAbortReason {
+    Cancelled,
+    ManualMouseMove,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GuiActionOutcome {
+    Ok(GuiActionResult),
+    Busy {
+        holder_worker_id: String,
+        task_summary: String,
+    },
+    AbortedByUser {
+        reason: HandsAbortReason,
+        message: String,
+    },
+    Failed {
+        error: String,
+        retryable: bool,
+    },
+}
+
+impl GuiActionOutcome {
+    pub fn busy(holder_worker_id: String, task_summary: String) -> Self {
+        Self::Busy {
+            holder_worker_id,
+            task_summary,
+        }
+    }
+
+    pub fn aborted_by_user(reason: HandsAbortReason) -> Self {
+        Self::AbortedByUser {
+            reason,
+            message: "Desktop control was aborted by the user. Do not retry until a new explicit user turn.".into(),
+        }
+    }
+
+    pub fn failed(error: impl Into<String>, retryable: bool) -> Self {
+        Self::Failed {
+            error: error.into(),
+            retryable,
+        }
+    }
+}
+
+fn encoded_dims_for(screen_size: (u32, u32), max_width_px: u32) -> (u32, u32) {
+    let (w, h) = screen_size;
+    if max_width_px > 0 && w > max_width_px && w > 0 {
+        let scale = max_width_px as f64 / w as f64;
+        (max_width_px, ((h as f64 * scale).round() as u32).max(1))
+    } else {
+        (w, h)
+    }
+}
+
+fn check_manual_mouse_move(
+    expected_cursor: Option<(f64, f64)>,
+    backend: &dyn GuiBackend,
+    tolerance_px: f64,
+) -> Option<HandsAbortReason> {
+    if let (Some(expected), Some(observed)) = (expected_cursor, backend.cursor_pos()) {
+        let dx = observed.0 - expected.0;
+        let dy = observed.1 - expected.1;
+        let distance_px = (dx * dx + dy * dy).sqrt();
+        if distance_px > tolerance_px {
+            return Some(HandsAbortReason::ManualMouseMove);
+        }
+    }
+    None
+}
+
+fn cancel_outcome() -> GuiActionOutcome {
+    GuiActionOutcome::aborted_by_user(HandsAbortReason::Cancelled)
+}
+
+fn scale_image_px(
+    x: f64,
+    y: f64,
+    encoded_size: (u32, u32),
+    screen_size: (u32, u32),
+) -> Result<(i32, i32), String> {
+    resolve_point(x, y, encoded_size, screen_size, CoordTarget::FullScreen)
+        .map(|p| (p.x, p.y))
+        .map_err(|err| err.to_string())
+}
+
+async fn capture_after_settle(
+    cancel: &CancellationToken,
+    backend: &dyn GuiBackend,
+    prev_frame: Option<&RawFrame>,
+    expected_cursor: Option<(f64, f64)>,
+    settle_budget: Duration,
+    poll_interval: Duration,
+    cfg: &HandsConfig,
+) -> Result<RawFrame, GuiActionOutcome> {
+    let deadline = Instant::now() + settle_budget;
+    let poll = poll_interval.max(Duration::from_millis(10));
+    let mut stable_anchor: Option<RawFrame> = None;
+    let mut saw_change = false;
+    let mut stable_polls = 0u32;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancel_outcome());
+        }
+        if let Some(reason) =
+            check_manual_mouse_move(expected_cursor, backend, cfg.mouse_abort_tolerance_px)
+        {
+            return Err(GuiActionOutcome::aborted_by_user(reason));
+        }
+
+        let frame = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancel_outcome()),
+            res = backend.capture_frame() => res.map_err(|err| GuiActionOutcome::failed(err.to_string(), true))?,
+        };
+
+        if settle_budget.is_zero() {
+            return Ok(frame);
+        }
+
+        // Wait until a change appears AND stays stable against `stable_anchor` for 2
+        // consecutive polls so slow cumulative fade animations finish before returning.
+        match stable_anchor.as_ref() {
+            None => {
+                stable_anchor = Some(frame.clone());
+                if prev_frame.is_none() {
+                    saw_change = true;
+                    stable_polls = 1;
+                } else if prev_frame.is_some_and(|prev| frames_changed(prev, &frame, &cfg.diff)) {
+                    saw_change = true;
+                    stable_polls = 0;
+                }
+            }
+            Some(anchor) => {
+                if frames_changed(anchor, &frame, &cfg.diff) {
+                    stable_anchor = Some(frame.clone());
+                    saw_change = true;
+                    stable_polls = 0;
+                } else if saw_change {
+                    stable_polls += 1;
+                    if stable_polls >= 2 {
+                        return Ok(frame);
+                    }
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Ok(frame);
+        }
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancel_outcome()),
+            _ = tokio::time::sleep(poll) => {}
+        }
+    }
+}
+
+enum PreparedOp {
+    None,
+    Sleep(Duration),
+    Type(String),
+    Action(ResolvedAction),
+}
+
+struct PreparedAction {
+    op: PreparedOp,
+    next_cursor: Option<(f64, f64)>,
+    settle_budget: Duration,
+}
+
+fn prepare_hands_action(
+    action: HandsAction,
+    encoded_size: (u32, u32),
+    screen_size: (u32, u32),
+    cfg: &HandsConfig,
+) -> Result<PreparedAction, String> {
+    let prep = |op, next_cursor, settle_budget| PreparedAction {
+        op,
+        next_cursor,
+        settle_budget,
+    };
+    match action {
+        HandsAction::Screenshot => Ok(prep(PreparedOp::None, None, Duration::ZERO)),
+        HandsAction::Crop {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+                return Err("crop x, y, width, and height must be finite numbers".into());
+            }
+            if width <= 0.0 || height <= 0.0 {
+                return Err("crop width and height must be > 0".into());
+            }
+            Ok(prep(PreparedOp::None, None, Duration::ZERO))
+        }
+        HandsAction::Wait { ms } => {
+            if ms == 0 {
+                return Err("wait ms must be > 0".into());
+            }
+            let clamped = ms.min(cfg.max_wait_ms.max(1));
+            Ok(prep(
+                PreparedOp::Sleep(Duration::from_millis(clamped)),
+                None,
+                Duration::ZERO,
+            ))
+        }
+        HandsAction::Type { text } => {
+            if text.is_empty() {
+                return Err("type text must not be empty".into());
+            }
+            Ok(prep(
+                PreparedOp::Type(text),
+                None,
+                Duration::from_millis(cfg.type_settle_ms),
+            ))
+        }
+        HandsAction::Key { combo } => {
+            let trimmed = combo.trim();
+            if trimmed.is_empty() {
+                return Err("key combo must not be empty".into());
+            }
+            Ok(prep(
+                PreparedOp::Action(ResolvedAction::Key {
+                    combo: trimmed.to_owned(),
+                }),
+                None,
+                Duration::from_millis(cfg.click_settle_ms),
+            ))
+        }
+        HandsAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
+            Ok(prep(
+                PreparedOp::Action(ResolvedAction::Click {
+                    x: sx,
+                    y: sy,
+                    button,
+                    count: count.clamp(1, 3),
+                }),
+                Some((sx as f64, sy as f64)),
+                Duration::from_millis(cfg.click_settle_ms),
+            ))
+        }
+        HandsAction::Move { x, y } => {
+            let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
+            Ok(prep(
+                PreparedOp::Action(ResolvedAction::Move { x: sx, y: sy }),
+                Some((sx as f64, sy as f64)),
+                Duration::from_millis(cfg.click_settle_ms),
+            ))
+        }
+        HandsAction::Drag { x1, y1, x2, y2 } => {
+            let (sx1, sy1) = scale_image_px(x1, y1, encoded_size, screen_size)?;
+            let (sx2, sy2) = scale_image_px(x2, y2, encoded_size, screen_size)?;
+            Ok(prep(
+                PreparedOp::Action(ResolvedAction::Drag {
+                    x1: sx1,
+                    y1: sy1,
+                    x2: sx2,
+                    y2: sy2,
+                }),
+                Some((sx2 as f64, sy2 as f64)),
+                Duration::from_millis(cfg.click_settle_ms),
+            ))
+        }
+        HandsAction::Scroll { x, y, dx, dy } => {
+            let (sx, sy) = scale_image_px(x, y, encoded_size, screen_size)?;
+            let dx = dx.clamp(-MAX_SCROLL_TICKS, MAX_SCROLL_TICKS);
+            let dy = dy.clamp(-MAX_SCROLL_TICKS, MAX_SCROLL_TICKS);
+            Ok(prep(
+                PreparedOp::Action(ResolvedAction::Scroll {
+                    x: Some(sx),
+                    y: Some(sy),
+                    dx,
+                    dy,
+                }),
+                Some((sx as f64, sy as f64)),
+                Duration::from_millis(cfg.click_settle_ms),
+            ))
+        }
+    }
+}
+
+/// Executes a single atomic desktop action and returns the resulting JPEG frame
+/// and diff metadata. Pointer coordinates use `image_pixels` against the encoded
+/// full-screen dimensions (`max_width_px`).
+pub async fn execute_gui_action(
+    cancel: &CancellationToken,
+    backend: &dyn GuiBackend,
+    state: &mut HandsSessionState,
+    action: HandsAction,
+    cfg: &HandsConfig,
+) -> GuiActionOutcome {
+    let started = Instant::now();
+    let screen_size = backend.screen_size();
+    let encoded_size = state
+        .last_frame
+        .as_ref()
+        .map(|f| encoded_dims_for((f.width, f.height), cfg.max_width_px))
+        .unwrap_or_else(|| encoded_dims_for(screen_size, cfg.max_width_px));
+
+    if cancel.is_cancelled() {
+        state.expected_cursor = None;
+        return cancel_outcome();
+    }
+
+    let is_read_only = matches!(action, HandsAction::Screenshot | HandsAction::Crop { .. });
+    if !is_read_only
+        && let Some(reason) =
+            check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
+    {
+        state.expected_cursor = None;
+        return GuiActionOutcome::aborted_by_user(reason);
+    }
+
+    let crop_request = match &action {
+        HandsAction::Crop {
+            x,
+            y,
+            width,
+            height,
+        } => Some((*x, *y, *width, *height)),
+        _ => None,
+    };
+
+    let PreparedAction {
+        op,
+        next_cursor,
+        settle_budget,
+    } = match prepare_hands_action(action, encoded_size, screen_size, cfg) {
+        Ok(p) => p,
+        Err(msg) => return GuiActionOutcome::failed(msg, false),
+    };
+
+    match op {
+        PreparedOp::None => {}
+        PreparedOp::Sleep(dur) => {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    state.expected_cursor = None;
+                    return cancel_outcome();
+                }
+                _ = tokio::time::sleep(dur) => {}
+            }
+        }
+        PreparedOp::Type(text) => {
+            if let Err(err) = backend.execute_type_chunk(&text, cancel).await {
+                state.expected_cursor = None;
+                return if cancel.is_cancelled() {
+                    cancel_outcome()
+                } else {
+                    GuiActionOutcome::failed(err.to_string(), false)
+                };
+            }
+            if cancel.is_cancelled() {
+                state.expected_cursor = None;
+                return cancel_outcome();
+            }
+        }
+        PreparedOp::Action(resolved) => {
+            if let Err(err) = backend.execute_action_cancelable(&resolved, cancel).await {
+                state.expected_cursor = None;
+                return if cancel.is_cancelled() {
+                    cancel_outcome()
+                } else {
+                    GuiActionOutcome::failed(err.to_string(), false)
+                };
+            }
+            if cancel.is_cancelled() {
+                state.expected_cursor = None;
+                return cancel_outcome();
+            }
+            if let Some(cursor) = next_cursor {
+                state.expected_cursor = Some(cursor);
+            }
+        }
+    }
+
+    let settle_expected_cursor = if is_read_only {
+        None
+    } else {
+        state.expected_cursor
+    };
+    let frame = match capture_after_settle(
+        cancel,
+        backend,
+        state.last_frame.as_ref(),
+        settle_expected_cursor,
+        settle_budget,
+        Duration::from_millis(cfg.settle_poll_ms),
+        cfg,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(outcome) => {
+            if matches!(outcome, GuiActionOutcome::AbortedByUser { .. }) {
+                state.expected_cursor = None;
+            }
+            return outcome;
+        }
+    };
+
+    let (changed, changed_pct) = match state.last_frame.as_ref() {
+        Some(prev) => {
+            let ratio = frame_diff_ratio(prev, &frame, &cfg.diff);
+            (
+                frames_changed(prev, &frame, &cfg.diff),
+                (ratio as f64) * 100.0,
+            )
+        }
+        None => (true, 100.0),
+    };
+
+    let (encoded, crop_region) = if let Some((x, y, w, h)) = crop_request {
+        let full_encoded_size = encoded_dims_for((frame.width, frame.height), cfg.max_width_px);
+        let (nx1, ny1) = match scale_image_px(x, y, full_encoded_size, (frame.width, frame.height)) {
+            Ok(p) => p,
+            Err(msg) => return GuiActionOutcome::failed(msg, false),
+        };
+        let (nx2, ny2) = match scale_image_px(
+            x + w,
+            y + h,
+            full_encoded_size,
+            (frame.width, frame.height),
+        ) {
+            Ok(p) => p,
+            Err(msg) => return GuiActionOutcome::failed(msg, false),
+        };
+        let (cropped, ctx) = match crop_frame(
+            &frame,
+            nx1 as u32,
+            ny1 as u32,
+            (nx2.saturating_add(1)) as u32,
+            (ny2.saturating_add(1)) as u32,
+            MIN_CROP_PX,
+        ) {
+            Ok(c) => c,
+            Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+        };
+        let enc = match encode_crop_frame(
+            &cropped,
+            cfg.max_width_px,
+            cfg.jpeg_quality,
+            MAX_CROP_UPSCALE,
+        ) {
+            Ok(e) => e,
+            Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+        };
+        let sx = full_encoded_size.0 as f64 / frame.width.max(1) as f64;
+        let sy = full_encoded_size.1 as f64 / frame.height.max(1) as f64;
+        let region = CropRegion {
+            origin_x: (ctx.origin_x as f64 * sx).round() as u32,
+            origin_y: (ctx.origin_y as f64 * sy).round() as u32,
+            width: (ctx.crop_width as f64 * sx).round().max(1.0) as u32,
+            height: (ctx.crop_height as f64 * sy).round().max(1.0) as u32,
+            full_width: full_encoded_size.0,
+            full_height: full_encoded_size.1,
+        };
+        (enc, Some(region))
+    } else {
+        let enc = match encode_frame(&frame, cfg.max_width_px, cfg.jpeg_quality) {
+            Ok(enc) => enc,
+            Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+        };
+        (enc, None)
+    };
+    let image_base64 = STANDARD.encode(&encoded.jpeg_bytes);
+    let frame_id = frame.frame_id;
+    state.last_frame = Some(frame);
+
+    GuiActionOutcome::Ok(GuiActionResult {
+        frame_id,
+        width: encoded.width,
+        height: encoded.height,
+        screen_width: screen_size.0,
+        screen_height: screen_size.1,
+        changed,
+        changed_pct,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        image_base64,
+        mime_type: "image/jpeg".to_owned(),
+        crop_region,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordedHandsOp {
+    Action(ResolvedAction),
+    TypeChunk(String),
+}
+
+struct MockHandsState {
+    frames: Vec<RawFrame>,
+    frame_idx: usize,
+    cursor: Option<(f64, f64)>,
+    events: Vec<RecordedHandsOp>,
+}
+
+/// Minimal in-memory `GuiBackend` for unit testing `execute_gui_action`.
+#[derive(Clone)]
+pub struct MockGuiHandsBackend {
+    screen_size: (u32, u32),
+    state: Arc<Mutex<MockHandsState>>,
+}
+
+impl MockGuiHandsBackend {
+    pub fn new(screen_size: (u32, u32), frames: Vec<RawFrame>) -> Self {
+        Self {
+            screen_size,
+            state: Arc::new(Mutex::new(MockHandsState {
+                frames,
+                frame_idx: 0,
+                cursor: None,
+                events: Vec::new(),
+            })),
+        }
+    }
+
+    pub fn set_cursor(&self, pos: (f64, f64)) {
+        self.state.lock().unwrap().cursor = Some(pos);
+    }
+
+    pub fn recorded_events(&self) -> Vec<RecordedHandsOp> {
+        self.state.lock().unwrap().events.clone()
+    }
+}
+
+impl GuiBackend for MockGuiHandsBackend {
+    fn screen_size(&self) -> (u32, u32) {
+        self.screen_size
+    }
+
+    fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            if st.frames.is_empty() {
+                return Err(GuiBackendError::Capture("no mock frames".into()));
+            }
+            let idx = st.frame_idx.min(st.frames.len() - 1);
+            let frame = st.frames[idx].clone();
+            if st.frame_idx + 1 < st.frames.len() {
+                st.frame_idx += 1;
+            }
+            Ok(frame)
+        })
+    }
+
+    fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap();
+            match op {
+                BackendOp::Action(action) => {
+                    match action {
+                        ResolvedAction::Click { x, y, .. } | ResolvedAction::Move { x, y } => {
+                            st.cursor = Some((*x as f64, *y as f64));
+                        }
+                        ResolvedAction::Drag { x2, y2, .. } => {
+                            st.cursor = Some((*x2 as f64, *y2 as f64));
+                        }
+                        ResolvedAction::Scroll {
+                            x: Some(x),
+                            y: Some(y),
+                            ..
+                        } => {
+                            st.cursor = Some((*x as f64, *y as f64));
+                        }
+                        _ => {}
+                    }
+                    st.events.push(RecordedHandsOp::Action(action.clone()));
+                }
+                BackendOp::TypeChunk(chunk) => {
+                    st.events.push(RecordedHandsOp::TypeChunk(chunk.to_owned()));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn cursor_pos(&self) -> Option<(f64, f64)> {
+        self.state.lock().unwrap().cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> HandsConfig {
+        HandsConfig {
+            click_settle_ms: 0,
+            type_settle_ms: 0,
+            settle_poll_ms: 10,
+            max_wait_ms: 50,
+            ..HandsConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_returns_raw_base64_and_diffs_against_last_frame() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1.clone(), f1]);
+        let mut state = HandsSessionState::default();
+        state.prepare_for_holder("w-1");
+
+        let out1 = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Screenshot,
+            &test_cfg(),
+        )
+        .await;
+        let GuiActionOutcome::Ok(r1) = out1 else {
+            panic!("expected Ok, got {out1:?}");
+        };
+        assert!(r1.changed);
+        assert_eq!(r1.changed_pct, 100.0);
+        assert_eq!((r1.width, r1.height), (1280, 720));
+        assert_eq!((r1.screen_width, r1.screen_height), (1920, 1080));
+        assert_eq!(r1.mime_type, "image/jpeg");
+        assert!(
+            !r1.image_base64.starts_with("data:"),
+            "image_base64 must be raw base64, not a data URL"
+        );
+        let decoded = STANDARD.decode(&r1.image_base64).expect("valid base64");
+        assert!(decoded.starts_with(&[0xff, 0xd8]), "expected JPEG SOI header");
+
+        let out2 = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Screenshot,
+            &test_cfg(),
+        )
+        .await;
+        let GuiActionOutcome::Ok(r2) = out2 else {
+            panic!("expected Ok, got {out2:?}");
+        };
+        assert!(!r2.changed);
+        assert_eq!(r2.changed_pct, 0.0);
+    }
+
+    #[tokio::test]
+    async fn click_scales_image_pixels_and_updates_expected_cursor() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
+        let mut state = HandsSessionState::default();
+        state.prepare_for_holder("w-1");
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Click {
+                x: 640.0,
+                y: 360.0,
+                button: ClickButton::Left,
+                count: 1,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((960.0, 540.0)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![RecordedHandsOp::Action(ResolvedAction::Click {
+                x: 960,
+                y: 540,
+                button: ClickButton::Left,
+                count: 1,
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_mouse_move_before_pointer_action_aborts_by_user() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
+        backend.set_cursor((100.0, 100.0));
+        let mut state = HandsSessionState {
+            expected_cursor: Some((500.0, 500.0)),
+            last_holder_worker_id: Some("w-1".into()),
+            ..HandsSessionState::default()
+        };
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Click {
+                x: 10.0,
+                y: 10.0,
+                button: ClickButton::Left,
+                count: 1,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(
+            out,
+            GuiActionOutcome::AbortedByUser {
+                reason: HandsAbortReason::ManualMouseMove,
+                ..
+            }
+        ));
+        assert!(backend.recorded_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_rejects_zero_clamps_large_and_cancels_promptly() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
+        let mut state = HandsSessionState::default();
+        let cfg = test_cfg();
+
+        let bad = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Wait { ms: 0 },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(
+            bad,
+            GuiActionOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+
+        let t0 = Instant::now();
+        let ok = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Wait { ms: 999_999 },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(ok, GuiActionOutcome::Ok(_)));
+        assert!(t0.elapsed() < Duration::from_secs(1), "wait must clamp to max_wait_ms");
+
+        cancel.cancel();
+        let aborted = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Wait { ms: 50 },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(
+            aborted,
+            GuiActionOutcome::AbortedByUser {
+                reason: HandsAbortReason::Cancelled,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn type_empty_rejected_and_non_empty_runs_chunk() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
+        let mut state = HandsSessionState::default();
+        let cfg = test_cfg();
+
+        let bad = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: String::new(),
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(
+            bad,
+            GuiActionOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+
+        let ok = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: "hello".into(),
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(ok, GuiActionOutcome::Ok(_)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![RecordedHandsOp::TypeChunk("hello".into())]
+        );
+    }
+
+    #[test]
+    fn holder_change_clears_last_frame_and_expected_cursor() {
+        let mut state = HandsSessionState {
+            last_frame: Some(RawFrame::solid_rgba(8, 8, [0, 0, 0, 255])),
+            expected_cursor: Some((12.0, 34.0)),
+            last_holder_worker_id: Some("w-a".into()),
+        };
+        state.prepare_for_holder("w-a");
+        assert!(state.last_frame.is_some());
+        assert_eq!(state.expected_cursor, Some((12.0, 34.0)));
+
+        state.prepare_for_holder("w-b");
+        assert!(state.last_frame.is_none());
+        assert!(state.expected_cursor.is_none());
+        assert_eq!(state.last_holder_worker_id.as_deref(), Some("w-b"));
+    }
+
+    #[tokio::test]
+    async fn manual_mouse_move_clears_expected_cursor_and_blocks_type_key() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
+        backend.set_cursor((100.0, 100.0));
+        let mut state = HandsSessionState {
+            expected_cursor: Some((500.0, 500.0)),
+            last_holder_worker_id: Some("w-1".into()),
+            ..HandsSessionState::default()
+        };
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Type {
+                text: "blocked".into(),
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(
+            out,
+            GuiActionOutcome::AbortedByUser {
+                reason: HandsAbortReason::ManualMouseMove,
+                ..
+            }
+        ));
+        assert_eq!(state.expected_cursor, None);
+        assert!(backend.recorded_events().is_empty());
+
+        // Subsequent key action after cursor reset does not hit stale ManualMouseMove.
+        let out_key = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Key {
+                combo: "  ctrl+plus ".into(),
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out_key, GuiActionOutcome::Ok(_)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![RecordedHandsOp::Action(ResolvedAction::Key {
+                combo: "ctrl+plus".into(),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_drag_scroll_and_invalid_key_behave_correctly() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let f2 = RawFrame::solid_rgba(1920, 1080, [200, 210, 220, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1, f2]);
+        let mut state = HandsSessionState::default();
+
+        let mv = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Move { x: 640.0, y: 360.0 },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(mv, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((960.0, 540.0)));
+
+        let dr = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Drag {
+                x1: 100.0,
+                y1: 100.0,
+                x2: 200.0,
+                y2: 200.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(dr, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((300.0, 300.0)));
+
+        let sc = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Scroll {
+                x: 320.0,
+                y: 180.0,
+                dx: 0,
+                dy: -3,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(sc, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((480.0, 270.0)));
+
+        let bad_key = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Key {
+                combo: "   ".into(),
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(
+            bad_key,
+            GuiActionOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn crop_returns_upscaled_region_and_keeps_full_last_frame() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [15, 25, 35, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1.clone(), f1]);
+        let mut state = HandsSessionState::default();
+
+        let bad = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Crop {
+                x: 100.0,
+                y: 100.0,
+                width: 0.0,
+                height: 50.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(
+            bad,
+            GuiActionOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Crop {
+                x: 455.0,
+                y: 155.0,
+                width: 180.0,
+                height: 180.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        let GuiActionOutcome::Ok(res) = out else {
+            panic!("expected Ok, got {out:?}");
+        };
+        let region = res.crop_region.expect("crop_region set");
+        assert_eq!(region.full_width, 1280);
+        assert_eq!(region.full_height, 720);
+        assert_eq!(region.origin_x, 455);
+        assert_eq!(region.origin_y, 155);
+        assert!((179..=182).contains(&region.width), "got {region:?}");
+        assert!((179..=182).contains(&region.height), "got {region:?}");
+        // Crop is upscaled (~3x) for sharp reading.
+        assert!(res.width > 500 && res.height > 500, "got {}x{}", res.width, res.height);
+        // Full-screen frame is preserved so next click still maps in 1280x720.
+        let kept = state.last_frame.as_ref().expect("last_frame kept");
+        assert_eq!((kept.width, kept.height), (1920, 1080));
+        // Second identical crop reports changed=false against the full frame.
+        let out2 = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Crop {
+                x: 455.0,
+                y: 155.0,
+                width: 180.0,
+                height: 180.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        let GuiActionOutcome::Ok(res2) = out2 else {
+            panic!("expected Ok");
+        };
+        assert!(!res2.changed);
+
+        // Moving the mouse must NOT cause read-only Screenshot or Crop to abort.
+        backend.set_cursor((10.0, 10.0));
+        state.expected_cursor = Some((900.0, 500.0));
+        let ro_shot = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Screenshot,
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(ro_shot, GuiActionOutcome::Ok(_)));
+        let ro_crop = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Crop {
+                x: 100.0,
+                y: 100.0,
+                width: 80.0,
+                height: 80.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(ro_crop, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((900.0, 500.0)));
+    }
+
+    #[tokio::test]
+    async fn capture_after_settle_waits_for_fade_animation_to_stabilize() {
+        let cancel = CancellationToken::new();
+        let prev = RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]);
+        let fade1 = RawFrame::solid_rgba(64, 36, [30, 30, 30, 255]);
+        let fade2 = RawFrame::solid_rgba(64, 36, [90, 90, 90, 255]);
+        let final_frame = RawFrame::solid_rgba(64, 36, [200, 200, 200, 255]);
+        let final_id = final_frame.frame_id;
+        let backend = MockGuiHandsBackend::new(
+            (64, 36),
+            vec![fade1, fade2, final_frame.clone(), final_frame.clone(), final_frame],
+        );
+        let cfg = HandsConfig {
+            click_settle_ms: 400,
+            settle_poll_ms: 10,
+            ..HandsConfig::default()
+        };
+        let settled = capture_after_settle(
+            &cancel,
+            &backend,
+            Some(&prev),
+            None,
+            Duration::from_millis(400),
+            Duration::from_millis(10),
+            &cfg,
+        )
+        .await
+        .expect("settled frame");
+        assert!(
+            settled.frame_id >= final_id,
+            "must not return mid-fade frame (got frame_id={}, expected >= {})",
+            settled.frame_id,
+            final_id
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_after_settle_static_without_prev_frame_returns_quickly() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(64, 36, [40, 40, 40, 255]);
+        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
+        let cfg = HandsConfig {
+            click_settle_ms: 450,
+            settle_poll_ms: 10,
+            ..HandsConfig::default()
+        };
+        let t0 = Instant::now();
+        let settled = capture_after_settle(
+            &cancel,
+            &backend,
+            None,
+            None,
+            Duration::from_millis(450),
+            Duration::from_millis(10),
+            &cfg,
+        )
+        .await
+        .expect("settled frame");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "static screen with no prev_frame should settle in ~1 extra poll, took {elapsed:?}"
+        );
+        assert_eq!(settled.rgba[0], 40);
+    }
+
+    #[tokio::test]
+    async fn capture_after_settle_waits_for_slow_cumulative_fade() {
+        let cancel = CancellationToken::new();
+        let prev = RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]);
+        let step1 = RawFrame::solid_rgba(64, 36, [4, 4, 4, 255]);
+        let step2 = RawFrame::solid_rgba(64, 36, [8, 8, 8, 255]);
+        let step3 = RawFrame::solid_rgba(64, 36, [12, 12, 12, 255]);
+        let step4 = RawFrame::solid_rgba(64, 36, [16, 16, 16, 255]);
+        let step5 = RawFrame::solid_rgba(64, 36, [20, 20, 20, 255]);
+        let final_frame = RawFrame::solid_rgba(64, 36, [24, 24, 24, 255]);
+        let final_id = final_frame.frame_id;
+        let backend = MockGuiHandsBackend::new(
+            (64, 36),
+            vec![
+                step1,
+                step2,
+                step3,
+                step4,
+                step5,
+                final_frame.clone(),
+                final_frame.clone(),
+                final_frame,
+            ],
+        );
+        let cfg = HandsConfig {
+            click_settle_ms: 450,
+            settle_poll_ms: 10,
+            ..HandsConfig::default()
+        };
+        let settled = capture_after_settle(
+            &cancel,
+            &backend,
+            Some(&prev),
+            None,
+            Duration::from_millis(450),
+            Duration::from_millis(10),
+            &cfg,
+        )
+        .await
+        .expect("settled frame");
+        assert_eq!(
+            settled.frame_id, final_id,
+            "must not return mid-fade frame (got frame_id={}, expected {})",
+            settled.frame_id, final_id
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_after_settle_ambient_motion_returns_at_budget() {
+        let cancel = CancellationToken::new();
+        let prev = RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]);
+        let frames: Vec<RawFrame> = (1u8..=20)
+            .map(|i| {
+                let v = i.wrapping_mul(20);
+                RawFrame::solid_rgba(64, 36, [v, v, v, 255])
+            })
+            .collect();
+        let backend = MockGuiHandsBackend::new((64, 36), frames);
+        let cfg = HandsConfig {
+            click_settle_ms: 80,
+            settle_poll_ms: 10,
+            ..HandsConfig::default()
+        };
+        let t0 = Instant::now();
+        let settled = capture_after_settle(
+            &cancel,
+            &backend,
+            Some(&prev),
+            None,
+            Duration::from_millis(80),
+            Duration::from_millis(10),
+            &cfg,
+        )
+        .await
+        .expect("should return latest frame when budget expires");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_millis(400),
+            "ambient motion should return cleanly at settle budget (80ms), took {elapsed:?}"
+        );
+        assert_ne!(settled.frame_id, prev.frame_id);
+    }
+
+    #[tokio::test]
+    async fn scroll_clamps_dx_dy_to_max_scroll_ticks() {
+        let cancel = CancellationToken::new();
+        let f1 = RawFrame::solid_rgba(1920, 1080, [10, 20, 30, 255]);
+        let backend = MockGuiHandsBackend::new((1920, 1080), vec![f1]);
+        let mut state = HandsSessionState::default();
+
+        let out = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Scroll {
+                x: 640.0,
+                y: 360.0,
+                dx: 999,
+                dy: -999,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out, GuiActionOutcome::Ok(_)));
+        assert_eq!(
+            backend.recorded_events(),
+            vec![RecordedHandsOp::Action(ResolvedAction::Scroll {
+                x: Some(960),
+                y: Some(540),
+                dx: MAX_SCROLL_TICKS,
+                dy: -MAX_SCROLL_TICKS,
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_gui_action_awaits_backend_release_on_cancel() {
+        struct CancelReleaseBackend {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            cancel: CancellationToken,
+            frame: RawFrame,
+        }
+
+        impl GuiBackend for CancelReleaseBackend {
+            fn screen_size(&self) -> (u32, u32) {
+                (64, 36)
+            }
+            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+                let frame = self.frame.clone();
+                Box::pin(async move { Ok(frame) })
+            }
+            fn execute<'a>(&'a self, _op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn execute_action_cancelable<'a>(
+                &'a self,
+                _action: &'a ResolvedAction,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                let events = self.events.clone();
+                let cancel = self.cancel.clone();
+                Box::pin(async move {
+                    events.lock().unwrap().push("action_press");
+                    cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    events.lock().unwrap().push("action_release");
+                    Err(GuiBackendError::Input("action cancelled".into()))
+                })
+            }
+            fn execute_type_chunk<'a>(
+                &'a self,
+                _chunk: &'a str,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                let events = self.events.clone();
+                let cancel = self.cancel.clone();
+                Box::pin(async move {
+                    events.lock().unwrap().push("type_press");
+                    cancel.cancel();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    events.lock().unwrap().push("type_release");
+                    Err(GuiBackendError::Input("type cancelled".into()))
+                })
+            }
+        }
+
+        let cancel1 = CancellationToken::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend = CancelReleaseBackend {
+            events: events.clone(),
+            cancel: cancel1.clone(),
+            frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
+        };
+        let mut state = HandsSessionState {
+            expected_cursor: Some((10.0, 10.0)),
+            ..HandsSessionState::default()
+        };
+
+        let out1 = execute_gui_action(
+            &cancel1,
+            &backend,
+            &mut state,
+            HandsAction::Drag {
+                x1: 1.0,
+                y1: 1.0,
+                x2: 20.0,
+                y2: 20.0,
+            },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out1, GuiActionOutcome::AbortedByUser { .. }));
+        assert_eq!(state.expected_cursor, None);
+
+        let cancel2 = CancellationToken::new();
+        let backend2 = CancelReleaseBackend {
+            events: events.clone(),
+            cancel: cancel2.clone(),
+            frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
+        };
+        let out2 = execute_gui_action(
+            &cancel2,
+            &backend2,
+            &mut state,
+            HandsAction::Type { text: "hi".into() },
+            &test_cfg(),
+        )
+        .await;
+        assert!(matches!(out2, GuiActionOutcome::AbortedByUser { .. }));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["action_press", "action_release", "type_press", "type_release"]
+        );
+    }
+}
