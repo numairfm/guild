@@ -604,7 +604,6 @@ impl WaylandPortalBackend {
                     )
                     .await
                 }
-                ResolvedAction::Wait { ms } => run_wait_with_cancel(*ms, cancel).await,
             }
     }
 }
@@ -615,14 +614,6 @@ fn is_already_registered_error(msg: &str) -> bool {
 
 fn stream_is_healthy(has_error: bool, has_quit_tx: bool, thread_alive: bool) -> bool {
     !has_error && has_quit_tx && thread_alive
-}
-
-async fn run_wait_with_cancel(ms: u64, cancel: &CancellationToken) -> Result<(), GuiBackendError> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(GuiBackendError::Input("wait cancelled".into())),
-        _ = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
-    }
 }
 
 async fn run_drag_with_cancel<Move, MoveFut, Btn, BtnFut>(
@@ -2163,23 +2154,6 @@ mod tests {
             *events.lock().unwrap(),
             vec!["move:10,20", "press", "move:300,400", "release"]
         );
-    }
-
-    #[tokio::test]
-    async fn run_wait_with_cancel_aborts_immediately() {
-        let cancel = CancellationToken::new();
-        let cancel_bg = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            cancel_bg.cancel();
-        });
-        let started = Instant::now();
-        let err = run_wait_with_cancel(5_000, &cancel)
-            .await
-            .expect_err("expected wait cancel");
-        let elapsed = started.elapsed();
-        assert!(err.to_string().contains("cancelled"), "{err}");
-        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
     }
 
     #[test]

@@ -23,7 +23,6 @@ pub const DEFAULT_HANDS_CLICK_SETTLE_MS: u64 = 450;
 pub const DEFAULT_HANDS_TYPE_SETTLE_MS: u64 = 200;
 pub const DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS: u64 = 120;
 pub const DEFAULT_HANDS_SETTLE_POLL_MS: u64 = 25;
-pub const DEFAULT_HANDS_MAX_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 12.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +60,6 @@ pub enum ResolvedAction {
         y: Option<i32>,
         dx: i32,
         dy: i32,
-    },
-    Wait {
-        ms: u64,
     },
 }
 
@@ -143,9 +139,6 @@ pub enum HandsAction {
     Key {
         combo: String,
     },
-    Wait {
-        ms: u64,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +149,6 @@ pub struct HandsConfig {
     pub type_settle_ms: u64,
     pub type_focus_delay_ms: u64,
     pub settle_poll_ms: u64,
-    pub max_wait_ms: u64,
     pub mouse_abort_tolerance_px: f64,
     pub diff: FrameDiffConfig,
 }
@@ -170,7 +162,6 @@ impl Default for HandsConfig {
             type_settle_ms: DEFAULT_HANDS_TYPE_SETTLE_MS,
             type_focus_delay_ms: DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS,
             settle_poll_ms: DEFAULT_HANDS_SETTLE_POLL_MS,
-            max_wait_ms: DEFAULT_HANDS_MAX_WAIT_MS,
             mouse_abort_tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
             diff: FrameDiffConfig::default(),
         }
@@ -462,16 +453,6 @@ fn prepare_hands_action(
                 steps: Vec::new(),
                 settle_budget: Duration::ZERO,
             })
-        }
-        HandsAction::Wait { ms } => {
-            if ms == 0 {
-                return Err("wait ms must be > 0".into());
-            }
-            let clamped = ms.min(cfg.max_wait_ms.max(1));
-            Ok(single(
-                PreparedStep::Sleep(Duration::from_millis(clamped)),
-                Duration::ZERO,
-            ))
         }
         HandsAction::Type { text, point } => {
             if text.is_empty() {
@@ -1006,7 +987,6 @@ mod tests {
             type_settle_ms: 0,
             type_focus_delay_ms: 0,
             settle_poll_ms: 10,
-            max_wait_ms: 50,
             ..HandsConfig::default()
         }
     }
@@ -1124,60 +1104,6 @@ mod tests {
             }
         ));
         assert!(backend.recorded_events().is_empty());
-    }
-
-    #[tokio::test]
-    async fn wait_rejects_zero_clamps_large_and_cancels_promptly() {
-        let cancel = CancellationToken::new();
-        let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
-        let mut state = HandsSessionState::default();
-        let cfg = test_cfg();
-
-        let bad = execute_gui_action(
-            &cancel,
-            &backend,
-            &mut state,
-            HandsAction::Wait { ms: 0 },
-            &cfg,
-        )
-        .await;
-        assert!(matches!(
-            bad,
-            GuiActionOutcome::Failed {
-                retryable: false,
-                ..
-            }
-        ));
-
-        let t0 = Instant::now();
-        let ok = execute_gui_action(
-            &cancel,
-            &backend,
-            &mut state,
-            HandsAction::Wait { ms: 999_999 },
-            &cfg,
-        )
-        .await;
-        assert!(matches!(ok, GuiActionOutcome::Ok(_)));
-        assert!(t0.elapsed() < Duration::from_secs(1), "wait must clamp to max_wait_ms");
-
-        cancel.cancel();
-        let aborted = execute_gui_action(
-            &cancel,
-            &backend,
-            &mut state,
-            HandsAction::Wait { ms: 50 },
-            &cfg,
-        )
-        .await;
-        assert!(matches!(
-            aborted,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::Cancelled,
-                ..
-            }
-        ));
     }
 
     #[tokio::test]
@@ -1535,7 +1461,6 @@ mod tests {
         let cfg = HandsConfig {
             type_settle_ms: 0,
             settle_poll_ms: 10,
-            max_wait_ms: 500,
             ..HandsConfig::default()
         };
 
@@ -1563,31 +1488,6 @@ mod tests {
             }
         ));
         assert!(*typed_chars.lock().unwrap() < 16);
-        assert_eq!(state.expected_cursor, None);
-
-        *cursor.lock().unwrap() = Some((50.0, 50.0));
-        let cursor_mover2 = Arc::clone(&cursor);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            *cursor_mover2.lock().unwrap() = Some((90.0, 50.0));
-        });
-        let wait_start = Instant::now();
-        let wait_out = execute_gui_action(
-            &CancellationToken::new(),
-            &backend,
-            &mut state,
-            HandsAction::Wait { ms: 400 },
-            &cfg,
-        )
-        .await;
-        assert!(matches!(
-            wait_out,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::ManualMouseMove,
-                ..
-            }
-        ));
-        assert!(wait_start.elapsed() < Duration::from_millis(200));
         assert_eq!(state.expected_cursor, None);
     }
 

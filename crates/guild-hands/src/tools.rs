@@ -227,13 +227,6 @@ pub fn parse_action(name: &str, args: &Value) -> Result<HandsAction, String> {
         "key" => Ok(HandsAction::Key {
             combo: req_str(args, "combo")?,
         }),
-        "wait" => {
-            let ms = args
-                .get("ms")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing or invalid integer argument 'ms'".to_owned())?;
-            Ok(HandsAction::Wait { ms })
-        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -302,7 +295,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "crop",
-            "description": "Capture a sharp upscaled close-up of rectangle (x, y, width, height) in full-screen screenshot pixel coordinates. Stateless: pointer tools always remain in full-screen coordinates.",
+            "description": "Read-only close-up of rectangle (x, y, width, height) in full-screen screenshot pixel coordinates. Use ONLY to read tiny or illegible text/numbers when the full screenshot is genuinely unreadable. Do NOT use crop to aim clicks or verify clear buttons, icons, or taskbar items. Stateless: pointer tools always remain in full-screen coordinates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -404,18 +397,6 @@ pub fn tool_definitions() -> Value {
                 "required": ["combo"],
                 "additionalProperties": false
             }
-        },
-        {
-            "name": "wait",
-            "description": "Wait for ms milliseconds (capped at 10000ms) and return a fresh screenshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "ms": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["ms"],
-                "additionalProperties": false
-            }
         }
     ])
 }
@@ -437,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_exposes_all_eleven_tools_with_schemas() {
+    fn tool_definitions_exposes_all_ten_tools_with_schemas() {
         let defs = tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be an array");
         let names: Vec<&str> = arr
@@ -456,8 +437,7 @@ mod tests {
                 "drag",
                 "scroll",
                 "type",
-                "key",
-                "wait"
+                "key"
             ]
         );
         for tool in arr {
