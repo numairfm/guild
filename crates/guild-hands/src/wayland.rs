@@ -33,8 +33,8 @@ use crate::hands::{BackendOp, ClickButton, GuiBackend, GuiBackendError, Resolved
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const FIRST_FRAME_POLL: Duration = Duration::from_millis(20);
 const CLICK_HOLD_DELAY: Duration = Duration::from_millis(25);
-const KEY_HOLD_DELAY: Duration = Duration::from_millis(22);
-const KEY_INTER_GAP_DELAY: Duration = Duration::from_millis(22);
+const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
+const KEY_INTER_GAP_DELAY: Duration = Duration::from_millis(10);
 const POINTER_MOVE_SETTLE_DELAY: Duration = Duration::from_millis(40);
 const DRAG_SETTLE_DELAY: Duration = POINTER_MOVE_SETTLE_DELAY;
 const CURSOR_POST_INJECT_GRACE: Duration = Duration::from_millis(100);
