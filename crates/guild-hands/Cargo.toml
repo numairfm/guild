@@ -19,3 +19,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+atspi = { version = "0.30.0", default-features = false, features = ["proxies", "connection", "tokio"] }

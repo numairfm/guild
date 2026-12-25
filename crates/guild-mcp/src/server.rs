@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use guild_hands::BoxFuture;
 use guild_hands::WaylandPortalBackend;
+use guild_hands::a11y::{A11yBackend, UiSnapshotOptions, default_a11y_backend};
 use guild_hands::hands::{GuiActionOutcome, GuiBackend, HandsConfig, HandsSessionState};
-use guild_hands::{call_tool, tool_definitions};
+use guild_hands::{call_tool, is_a11y_tool, parse_ui_snapshot_args, tool_definitions};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,7 @@ impl BackendProvider for WaylandPortalProvider {
 
 pub struct McpServer<P: BackendProvider> {
     provider: P,
+    a11y: Box<dyn A11yBackend>,
     state: HandsSessionState,
     config: HandsConfig,
     cancel: CancellationToken,
@@ -91,10 +93,17 @@ impl<P: BackendProvider> McpServer<P> {
     pub fn new(provider: P, config: HandsConfig, cancel: CancellationToken) -> Self {
         Self {
             provider,
+            a11y: default_a11y_backend(),
             state: HandsSessionState::default(),
             config,
             cancel,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_a11y(mut self, a11y: Box<dyn A11yBackend>) -> Self {
+        self.a11y = a11y;
+        self
     }
 
     pub async fn run_stdio<R, W>(&mut self, mut reader: R, mut writer: W) -> std::io::Result<()>
@@ -182,10 +191,44 @@ impl<P: BackendProvider> McpServer<P> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "tools/call requires string 'name'".to_owned()))?;
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) => v.clone(),
+        };
+
+        if is_a11y_tool(name) {
+            let (query, max_elements) = match parse_ui_snapshot_args(&args) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    return Ok(json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
+                    }));
+                }
+            };
+            let screen_size = self
+                .state
+                .last_frame
+                .as_ref()
+                .map(|f| (f.width, f.height));
+            let encoded_size = screen_size
+                .map(|s| guild_hands::encoded_size_for_screen(s, self.config.max_width_px));
+            let opts = UiSnapshotOptions {
+                query,
+                max_elements,
+                screen_size,
+                encoded_size,
+                max_width_px: self.config.max_width_px,
+            };
+            let res = self.a11y.snapshot(&opts, &self.cancel).await;
+            return Ok(json!({
+                "isError": false,
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&res).unwrap_or_default(),
+                }],
+            }));
+        }
 
         let outcome = match self.provider.ensure_connected().await {
             Ok(backend) => {
@@ -334,5 +377,59 @@ mod tests {
         let meta: Value =
             serde_json::from_str(click["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(meta["changed"], true);
+    }
+
+    #[tokio::test]
+    async fn stdio_ui_snapshot_skips_portal_connection() {
+        struct PanicProvider;
+        impl BackendProvider for PanicProvider {
+            type Backend = MockGuiHandsBackend;
+            fn ensure_connected(&mut self) -> BoxFuture<'_, Result<&Self::Backend, String>> {
+                panic!("ui_snapshot must never connect the portal backend");
+            }
+        }
+
+        let mock_a11y = guild_hands::MockA11yBackend::new(
+            Some(guild_hands::RawWindowCandidate {
+                app: "krunner".into(),
+                title: "KRunner".into(),
+                bounds: guild_hands::RectPx {
+                    x: 0,
+                    y: 0,
+                    width: 563,
+                    height: 144,
+                },
+                active: true,
+            }),
+            vec![guild_hands::RawUiElement {
+                role: guild_hands::UiRole::Input,
+                name: "Search".into(),
+                screen_bounds: guild_hands::RectPx {
+                    x: 39,
+                    y: 4,
+                    width: 450,
+                    height: 30,
+                },
+                focused: true,
+            }],
+            Some((1920, 1080)),
+        );
+        let mut server = McpServer::new(PanicProvider, fast_cfg(), CancellationToken::new())
+            .with_a11y(Box::new(mock_a11y));
+
+        let resp = server
+            .handle_raw_line(
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_snapshot","arguments":{}}})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1);
+        let parsed: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["coord_space"], "image_pixels");
+        assert_eq!(parsed["elements"][0]["name"], "Search");
     }
 }

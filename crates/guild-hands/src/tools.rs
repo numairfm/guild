@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::a11y::{DEFAULT_UI_SNAPSHOT_MAX_ELEMENTS, MAX_UI_SNAPSHOT_ELEMENTS};
 use crate::hands::{
     ClickButton, GuiActionOutcome, GuiBackend, HandsAction, HandsConfig, HandsSessionState,
     execute_gui_action_with_capture,
@@ -26,6 +27,48 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("missing or invalid string argument '{key}'"))
+}
+
+/// Returns true if `name` is a read-only accessibility tool handled via `A11yBackend`
+/// rather than `GuiBackend`.
+pub fn is_a11y_tool(name: &str) -> bool {
+    name == "ui_snapshot"
+}
+
+/// Parses arguments for the `ui_snapshot` accessibility tool.
+pub fn parse_ui_snapshot_args(args: &Value) -> Result<(Option<String>, usize), String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "ui_snapshot arguments must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if key != "query" && key != "max_elements" {
+            return Err(format!("unknown argument '{key}' for ui_snapshot"));
+        }
+    }
+    let query = match obj.get("query") {
+        None => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("query must be a string".to_owned()),
+    };
+    let max_elements = match obj.get("max_elements") {
+        None => DEFAULT_UI_SNAPSHOT_MAX_ELEMENTS,
+        Some(Value::Number(n)) => {
+            let raw = n
+                .as_u64()
+                .ok_or_else(|| "max_elements must be a positive integer".to_owned())?;
+            if raw == 0 || raw > MAX_UI_SNAPSHOT_ELEMENTS as u64 {
+                return Err(format!(
+                    "max_elements must be between 1 and {MAX_UI_SNAPSHOT_ELEMENTS}"
+                ));
+            }
+            raw as usize
+        }
+        Some(_) => return Err("max_elements must be an integer".to_owned()),
+    };
+    Ok((query, max_elements))
 }
 
 /// Parses an MCP/JSON tool invocation into a typed `HandsAction`.
@@ -128,6 +171,18 @@ pub async fn call_tool(
 /// Canonical MCP-compatible tool definitions shared by `guild-mcp` and embedded hosts.
 pub fn tool_definitions() -> Value {
     json!([
+        {
+            "name": "ui_snapshot",
+            "description": "Read-only snapshot of the active window's accessibility tree (button/field roles, names, and pixel bounds) without taking a screenshot or popping up a capture dialog. Prefer this before screenshot on standard desktop apps; if status is 'empty_tree' or 'unavailable', fall back to screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive filter matching element name or role." },
+                    "max_elements": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Maximum elements to return (default 120, max 250)." }
+                },
+                "additionalProperties": false
+            }
+        },
         {
             "name": "screenshot",
             "description": "Capture the current desktop screen without moving the mouse or pressing keys. Returns frame_id, dimensions, changed status, and the JPEG screenshot.",
@@ -271,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_exposes_all_nine_tools_with_schemas() {
+    fn tool_definitions_exposes_all_ten_tools_with_schemas() {
         let defs = tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be an array");
         let names: Vec<&str> = arr
@@ -281,6 +336,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "ui_snapshot",
                 "screenshot",
                 "crop",
                 "click",
@@ -299,10 +355,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_ui_snapshot_args_rejects_unknown_keys_and_non_objects() {
+        assert!(parse_ui_snapshot_args(&json!({"bogus": true})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"max_elemnts": 10})).is_err());
+        assert!(parse_ui_snapshot_args(&json!("not an object")).is_err());
+        assert!(parse_ui_snapshot_args(&json!([1, 2, 3])).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"max_elements": 0})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"max_elements": 999})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"query": 123})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"query": null})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"max_elements": null})).is_err());
+        assert_eq!(
+            parse_ui_snapshot_args(&json!({"query": "save", "max_elements": 20})).unwrap(),
+            (Some("save".into()), 20)
+        );
+    }
+
+    #[test]
     fn every_defined_tool_has_a_parse_action_arm() {
         let defs = tool_definitions();
         for tool in defs.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
+            if is_a11y_tool(name) {
+                assert!(parse_ui_snapshot_args(&json!({})).is_ok());
+                continue;
+            }
             let err = parse_action(name, &json!({})).err();
             if let Some(msg) = err {
                 assert!(
