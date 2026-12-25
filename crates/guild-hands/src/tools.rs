@@ -127,7 +127,11 @@ fn parse_steps(args: &Value) -> Result<Vec<HandsAction>, String> {
                 "step {idx}: '{tool}' is not allowed inside run_steps"
             ));
         }
-        let action = parse_action(tool, item)
+        let step_args = item
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let action = parse_action(tool, &step_args)
             .map_err(|msg| format!("step {idx} ({tool}): {msg}"))?;
         actions.push(action);
     }
@@ -298,19 +302,7 @@ pub fn tool_definitions() -> Value {
                                     "type": "string",
                                     "enum": ["click", "move", "drag", "scroll", "type", "key", "wait"]
                                 },
-                                "x": { "type": "number", "description": "X pixel coordinate (click, move, scroll)." },
-                                "y": { "type": "number", "description": "Y pixel coordinate (click, move, scroll)." },
-                                "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (click)." },
-                                "count": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Click count 1-3 (click)." },
-                                "x1": { "type": "number", "description": "Start X pixel coordinate (drag)." },
-                                "y1": { "type": "number", "description": "Start Y pixel coordinate (drag)." },
-                                "x2": { "type": "number", "description": "End X pixel coordinate (drag)." },
-                                "y2": { "type": "number", "description": "End Y pixel coordinate (drag)." },
-                                "dx": { "type": "integer", "description": "Horizontal scroll ticks, +/-50 (scroll)." },
-                                "dy": { "type": "integer", "description": "Vertical scroll ticks, +/-50 (scroll)." },
-                                "text": { "type": "string", "description": "Text to type (type)." },
-                                "combo": { "type": "string", "description": "Key name or chord (key)." },
-                                "ms": { "type": "integer", "minimum": 0, "description": "Wait duration in ms, max 10000 (wait)." }
+                                "args": { "type": "object" }
                             },
                             "required": ["tool"],
                             "additionalProperties": false
@@ -495,9 +487,9 @@ mod tests {
             "run_steps",
             &json!({
                 "steps": [
-                    { "tool": "click", "x": 10, "y": 20 },
-                    { "tool": "type", "text": "hello" },
-                    { "tool": "key", "combo": "enter" }
+                    { "tool": "click", "args": { "x": 10, "y": 20 } },
+                    { "tool": "type", "args": { "text": "hello" } },
+                    { "tool": "key", "args": { "combo": "enter" } }
                 ]
             }),
             &fast_cfg(),
@@ -525,8 +517,8 @@ mod tests {
                 "run_steps",
                 &json!({
                     "steps": [
-                        { "tool": "click", "x": 10, "y": 10 },
-                        { "tool": forbidden }
+                        { "tool": "click", "args": { "x": 10, "y": 10 } },
+                        { "tool": forbidden, "args": {} }
                     ]
                 }),
                 &fast_cfg(),
@@ -542,8 +534,8 @@ mod tests {
             "run_steps",
             &json!({
                 "steps": [
-                    { "tool": "click", "x": 10, "y": 10 },
-                    { "tool": "click", "x": "oops", "y": 10 }
+                    { "tool": "click", "args": { "x": 10, "y": 10 } },
+                    { "tool": "click", "args": { "x": "oops", "y": 10 } }
                 ]
             }),
             &fast_cfg(),
