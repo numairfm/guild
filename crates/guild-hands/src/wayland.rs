@@ -60,6 +60,55 @@ struct SharedStreamState {
     error: Option<String>,
 }
 
+/// Cloneable read-only handle to the live PipeWire video stream.
+///
+/// Shares the same `Arc<Mutex<SharedStreamState>>` as `WaylandPortalBackend` so callers
+/// can read frames concurrently without acquiring input ownership or disturbing
+/// cursor-tracking state.
+#[derive(Clone)]
+pub struct ScreenReader {
+    screen_size: (u32, u32),
+    shared: Arc<Mutex<SharedStreamState>>,
+}
+
+impl ScreenReader {
+    pub fn screen_size(&self) -> (u32, u32) {
+        self.screen_size
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.error.is_none()
+    }
+
+    pub async fn capture_frame(&self) -> Result<RawFrame, GuiBackendError> {
+        wait_for_latest_frame(&self.shared).await
+    }
+}
+
+async fn wait_for_latest_frame(
+    shared: &Arc<Mutex<SharedStreamState>>,
+) -> Result<RawFrame, GuiBackendError> {
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+    loop {
+        {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(frame) = &st.latest_frame {
+                return Ok(frame.clone());
+            }
+            if let Some(err) = &st.error {
+                return Err(GuiBackendError::Capture(err.clone()));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(GuiBackendError::Capture(
+                "timed out waiting for first PipeWire frame".into(),
+            ));
+        }
+        tokio::time::sleep(FIRST_FRAME_POLL).await;
+    }
+}
+
 pub struct WaylandPortalBackend {
     rd: RemoteDesktop,
     session: Arc<Session<RemoteDesktop>>,
@@ -314,6 +363,13 @@ impl WaylandPortalBackend {
         }
     }
 
+    pub fn screen_reader(&self) -> ScreenReader {
+        ScreenReader {
+            screen_size: self.screen_size,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     fn stop_pipewire(&self) {
         if let Some(handle) = self
             .closed_watch
@@ -382,26 +438,7 @@ impl GuiBackend for WaylandPortalBackend {
     }
 
     fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
-        Box::pin(async move {
-            let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-            loop {
-                {
-                    let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(frame) = &st.latest_frame {
-                        return Ok(frame.clone());
-                    }
-                    if let Some(err) = &st.error {
-                        return Err(GuiBackendError::Capture(err.clone()));
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return Err(GuiBackendError::Capture(
-                        "timed out waiting for first PipeWire frame".into(),
-                    ));
-                }
-                tokio::time::sleep(FIRST_FRAME_POLL).await;
-            }
-        })
+        Box::pin(async move { wait_for_latest_frame(&self.shared).await })
     }
 
     fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {

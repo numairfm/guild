@@ -23,10 +23,11 @@ pub use diff::{
 pub use hands::{
     BackendOp, ClickButton, CropRegion, GuiActionOutcome, GuiActionResult, GuiBackend,
     GuiBackendError, HandsAbortReason, HandsAction, HandsConfig, HandsSessionState,
-    MockGuiHandsBackend, RecordedHandsOp, ResolvedAction, execute_gui_action,
+    MockGuiHandsBackend, RecordedHandsOp, ResolvedAction, encode_crop_outcome,
+    encode_screenshot_outcome, execute_gui_action,
 };
 pub use tools::{
-    call_tool, is_a11y_tool, parse_action, parse_ui_act_args, parse_ui_snapshot_args,
-    tool_definitions,
+    call_tool, is_a11y_tool, is_read_only_gui_tool, parse_action, parse_ui_act_args,
+    parse_ui_snapshot_args, tool_definitions,
 };
-pub use wayland::WaylandPortalBackend;
+pub use wayland::{ScreenReader, WaylandPortalBackend};

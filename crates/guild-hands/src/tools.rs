@@ -38,6 +38,12 @@ pub fn is_a11y_tool(name: &str) -> bool {
     matches!(name, "ui_snapshot" | "ui_act")
 }
 
+/// Returns true if `name` is a read-only visual capture tool that does not
+/// inject mouse/keyboard input.
+pub fn is_read_only_gui_tool(name: &str) -> bool {
+    matches!(name, "screenshot" | "crop")
+}
+
 /// Parses arguments for `ui_snapshot`: `(app, query, max_elements)`.
 pub fn parse_ui_snapshot_args(
     args: &Value,

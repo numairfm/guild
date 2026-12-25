@@ -564,6 +564,108 @@ fn prepare_hands_action(
     }
 }
 
+/// Encodes a standalone read-only screenshot without mutating any session or cursor state.
+pub fn encode_screenshot_outcome(
+    frame: &RawFrame,
+    screen_size: (u32, u32),
+    cfg: &HandsConfig,
+    elapsed_ms: u64,
+) -> GuiActionOutcome {
+    let enc = match encode_frame(frame, cfg.max_width_px, cfg.jpeg_quality) {
+        Ok(enc) => enc,
+        Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+    };
+    GuiActionOutcome::Ok(GuiActionResult {
+        frame_id: frame.frame_id,
+        width: enc.width,
+        height: enc.height,
+        screen_width: screen_size.0,
+        screen_height: screen_size.1,
+        changed: true,
+        changed_pct: 100.0,
+        elapsed_ms,
+        image_base64: STANDARD.encode(&enc.jpeg_bytes),
+        mime_type: "image/jpeg".to_owned(),
+        crop_region: None,
+    })
+}
+
+/// Encodes a standalone read-only crop close-up without mutating any session or cursor state.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_crop_outcome(
+    frame: &RawFrame,
+    screen_size: (u32, u32),
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    cfg: &HandsConfig,
+    elapsed_ms: u64,
+) -> GuiActionOutcome {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return GuiActionOutcome::failed("crop x, y, width, and height must be finite numbers", false);
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return GuiActionOutcome::failed("crop width and height must be > 0", false);
+    }
+    let full_encoded_size = encoded_dims_for((frame.width, frame.height), cfg.max_width_px);
+    let (nx1, ny1) = match scale_image_px(x, y, full_encoded_size, (frame.width, frame.height)) {
+        Ok(p) => p,
+        Err(msg) => return GuiActionOutcome::failed(msg, false),
+    };
+    let (nx2, ny2) = match scale_image_px(
+        x + width,
+        y + height,
+        full_encoded_size,
+        (frame.width, frame.height),
+    ) {
+        Ok(p) => p,
+        Err(msg) => return GuiActionOutcome::failed(msg, false),
+    };
+    let (cropped, ctx) = match crop_frame(
+        frame,
+        nx1 as u32,
+        ny1 as u32,
+        (nx2.saturating_add(1)) as u32,
+        (ny2.saturating_add(1)) as u32,
+        MIN_CROP_PX,
+    ) {
+        Ok(c) => c,
+        Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+    };
+    let enc = match encode_crop_frame(
+        &cropped,
+        cfg.max_width_px,
+        cfg.jpeg_quality,
+        MAX_CROP_UPSCALE,
+    ) {
+        Ok(e) => e,
+        Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
+    };
+    let sx = full_encoded_size.0 as f64 / frame.width.max(1) as f64;
+    let sy = full_encoded_size.1 as f64 / frame.height.max(1) as f64;
+    GuiActionOutcome::Ok(GuiActionResult {
+        frame_id: frame.frame_id,
+        width: enc.width,
+        height: enc.height,
+        screen_width: screen_size.0,
+        screen_height: screen_size.1,
+        changed: true,
+        changed_pct: 100.0,
+        elapsed_ms,
+        image_base64: STANDARD.encode(&enc.jpeg_bytes),
+        mime_type: "image/jpeg".to_owned(),
+        crop_region: Some(CropRegion {
+            origin_x: (ctx.origin_x as f64 * sx).round() as u32,
+            origin_y: (ctx.origin_y as f64 * sy).round() as u32,
+            width: (ctx.crop_width as f64 * sx).round().max(1.0) as u32,
+            height: (ctx.crop_height as f64 * sy).round().max(1.0) as u32,
+            full_width: full_encoded_size.0,
+            full_height: full_encoded_size.1,
+        }),
+    })
+}
+
 /// Executes a single atomic desktop action and returns the resulting JPEG frame
 /// and diff metadata. Pointer coordinates use `image_pixels` against the encoded
 /// full-screen dimensions (`max_width_px`).
