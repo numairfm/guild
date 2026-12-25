@@ -3,7 +3,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hands::{
     ClickButton, GuiActionOutcome, GuiBackend, HandsAction, HandsConfig, HandsSessionState,
-    MAX_RUN_STEPS, execute_gui_action, execute_gui_steps,
+    execute_gui_action,
 };
 
 fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
@@ -102,42 +102,6 @@ pub fn parse_action(name: &str, args: &Value) -> Result<HandsAction, String> {
     }
 }
 
-fn parse_steps(args: &Value) -> Result<Vec<HandsAction>, String> {
-    let arr = args
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "run_steps requires a 'steps' array".to_owned())?;
-    if arr.is_empty() {
-        return Err("run_steps requires at least 1 step".to_owned());
-    }
-    if arr.len() > MAX_RUN_STEPS {
-        return Err(format!(
-            "run_steps accepts at most {MAX_RUN_STEPS} steps (got {})",
-            arr.len()
-        ));
-    }
-    let mut actions = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
-        let tool = item
-            .get("tool")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("step {idx}: missing string 'tool'"))?;
-        if matches!(tool, "run_steps" | "screenshot" | "crop") {
-            return Err(format!(
-                "step {idx}: '{tool}' is not allowed inside run_steps"
-            ));
-        }
-        let step_args = item
-            .get("args")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let action = parse_action(tool, &step_args)
-            .map_err(|msg| format!("step {idx} ({tool}): {msg}"))?;
-        actions.push(action);
-    }
-    Ok(actions)
-}
-
 /// Parses and executes a named tool call directly against `backend`.
 ///
 /// Invalid tool names or arguments return `GuiActionOutcome::Failed { retryable: false, .. }`
@@ -150,13 +114,6 @@ pub async fn call_tool(
     args: &Value,
     cfg: &HandsConfig,
 ) -> GuiActionOutcome {
-    if name == "run_steps" {
-        let steps = match parse_steps(args) {
-            Ok(s) => s,
-            Err(msg) => return GuiActionOutcome::failed(msg, false),
-        };
-        return execute_gui_steps(cancel, backend, state, steps, cfg).await;
-    }
     let action = match parse_action(name, args) {
         Ok(a) => a,
         Err(msg) => return GuiActionOutcome::failed(msg, false),
@@ -284,34 +241,6 @@ pub fn tool_definitions() -> Value {
                 "required": ["ms"],
                 "additionalProperties": false
             }
-        },
-        {
-            "name": "run_steps",
-            "description": "Execute up to 50 input steps (click, move, drag, scroll, type, key, wait) sequentially with no intermediate screenshots and return one final settled screenshot. Use only for predictable sequences; do not batch branching UI or destructive actions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 50,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": {
-                                    "type": "string",
-                                    "enum": ["click", "move", "drag", "scroll", "type", "key", "wait"]
-                                },
-                                "args": { "type": "object" }
-                            },
-                            "required": ["tool"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
-                "required": ["steps"],
-                "additionalProperties": false
-            }
         }
     ])
 }
@@ -350,8 +279,7 @@ mod tests {
                 "scroll",
                 "type",
                 "key",
-                "wait",
-                "run_steps"
+                "wait"
             ]
         );
         for tool in arr {
@@ -365,9 +293,6 @@ mod tests {
         let defs = tool_definitions();
         for tool in defs.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
-            if name == "run_steps" {
-                continue;
-            }
             let err = parse_action(name, &json!({})).err();
             if let Some(msg) = err {
                 assert!(
@@ -469,85 +394,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[tokio::test]
-    async fn call_tool_run_steps_executes_batch_and_returns_single_screenshot() {
-        let f1 = RawFrame::solid_rgba(64, 36, [20, 40, 60, 255]);
-        let f2 = RawFrame::solid_rgba(64, 36, [200, 100, 50, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1, f2]);
-        let mut state = HandsSessionState::default();
-        let cancel = CancellationToken::new();
-
-        let _ = call_tool(&cancel, &backend, &mut state, "screenshot", &json!({}), &fast_cfg()).await;
-        let res = call_tool(
-            &cancel,
-            &backend,
-            &mut state,
-            "run_steps",
-            &json!({
-                "steps": [
-                    { "tool": "click", "args": { "x": 10, "y": 20 } },
-                    { "tool": "type", "args": { "text": "hello" } },
-                    { "tool": "key", "args": { "combo": "enter" } }
-                ]
-            }),
-            &fast_cfg(),
-        )
-        .await;
-        match res {
-            GuiActionOutcome::Ok(ok) => assert!(ok.changed),
-            other => panic!("expected Ok, got {other:?}"),
-        }
-        assert_eq!(backend.recorded_ops().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn call_tool_run_steps_rejects_nested_and_invalid_without_executing() {
-        let f1 = RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
-        let mut state = HandsSessionState::default();
-        let cancel = CancellationToken::new();
-
-        for forbidden in ["run_steps", "screenshot", "crop"] {
-            let res = call_tool(
-                &cancel,
-                &backend,
-                &mut state,
-                "run_steps",
-                &json!({
-                    "steps": [
-                        { "tool": "click", "args": { "x": 10, "y": 10 } },
-                        { "tool": forbidden, "args": {} }
-                    ]
-                }),
-                &fast_cfg(),
-            )
-            .await;
-            assert!(matches!(res, GuiActionOutcome::Failed { retryable: false, .. }));
-        }
-
-        let bad_step = call_tool(
-            &cancel,
-            &backend,
-            &mut state,
-            "run_steps",
-            &json!({
-                "steps": [
-                    { "tool": "click", "args": { "x": 10, "y": 10 } },
-                    { "tool": "click", "args": { "x": "oops", "y": 10 } }
-                ]
-            }),
-            &fast_cfg(),
-        )
-        .await;
-        match bad_step {
-            GuiActionOutcome::Failed { error, retryable } => {
-                assert!(!retryable);
-                assert!(error.contains("step 1"), "expected step index in '{error}'");
-            }
-            other => panic!("expected Failed, got {other:?}"),
-        }
-        assert!(backend.recorded_ops().is_empty());
     }
 }

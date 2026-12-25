@@ -16,7 +16,6 @@ use crate::diff::{
 pub const MIN_CROP_PX: u32 = 16;
 pub const MAX_CROP_UPSCALE: u32 = 3;
 pub const MAX_SCROLL_TICKS: i32 = 50;
-pub const MAX_RUN_STEPS: usize = 50;
 
 pub const DEFAULT_HANDS_JPEG_QUALITY: u8 = 75;
 pub const DEFAULT_HANDS_MAX_WIDTH_PX: u32 = 1280;
@@ -521,13 +520,57 @@ fn prepare_hands_action(
     }
 }
 
-async fn run_prepared_op(
+/// Executes a single atomic desktop action and returns the resulting JPEG frame
+/// and diff metadata. Pointer coordinates use `image_pixels` against the encoded
+/// full-screen dimensions (`max_width_px`).
+pub async fn execute_gui_action(
     cancel: &CancellationToken,
     backend: &dyn GuiBackend,
     state: &mut HandsSessionState,
-    op: PreparedOp,
-    next_cursor: Option<(f64, f64)>,
-) -> Result<(), GuiActionOutcome> {
+    action: HandsAction,
+    cfg: &HandsConfig,
+) -> GuiActionOutcome {
+    let started = Instant::now();
+    let screen_size = backend.screen_size();
+    let encoded_size = state
+        .last_frame
+        .as_ref()
+        .map(|f| encoded_dims_for((f.width, f.height), cfg.max_width_px))
+        .unwrap_or_else(|| encoded_dims_for(screen_size, cfg.max_width_px));
+
+    if cancel.is_cancelled() {
+        state.expected_cursor = None;
+        return cancel_outcome();
+    }
+
+    let is_read_only = matches!(action, HandsAction::Screenshot | HandsAction::Crop { .. });
+    if !is_read_only
+        && let Some(reason) =
+            check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
+    {
+        state.expected_cursor = None;
+        return GuiActionOutcome::aborted_by_user(reason);
+    }
+
+    let crop_request = match &action {
+        HandsAction::Crop {
+            x,
+            y,
+            width,
+            height,
+        } => Some((*x, *y, *width, *height)),
+        _ => None,
+    };
+
+    let PreparedAction {
+        op,
+        next_cursor,
+        settle_budget,
+    } = match prepare_hands_action(action, encoded_size, screen_size, cfg) {
+        Ok(p) => p,
+        Err(msg) => return GuiActionOutcome::failed(msg, false),
+    };
+
     match op {
         PreparedOp::None => {}
         PreparedOp::Sleep(dur) => {
@@ -535,7 +578,7 @@ async fn run_prepared_op(
                 biased;
                 _ = cancel.cancelled() => {
                     state.expected_cursor = None;
-                    return Err(cancel_outcome());
+                    return cancel_outcome();
                 }
                 _ = tokio::time::sleep(dur) => {}
             }
@@ -543,49 +586,36 @@ async fn run_prepared_op(
         PreparedOp::Type(text) => {
             if let Err(err) = backend.execute_type_chunk(&text, cancel).await {
                 state.expected_cursor = None;
-                return Err(if cancel.is_cancelled() {
+                return if cancel.is_cancelled() {
                     cancel_outcome()
                 } else {
                     GuiActionOutcome::failed(err.to_string(), false)
-                });
+                };
             }
             if cancel.is_cancelled() {
                 state.expected_cursor = None;
-                return Err(cancel_outcome());
+                return cancel_outcome();
             }
         }
         PreparedOp::Action(resolved) => {
             if let Err(err) = backend.execute_action_cancelable(&resolved, cancel).await {
                 state.expected_cursor = None;
-                return Err(if cancel.is_cancelled() {
+                return if cancel.is_cancelled() {
                     cancel_outcome()
                 } else {
                     GuiActionOutcome::failed(err.to_string(), false)
-                });
+                };
             }
             if cancel.is_cancelled() {
                 state.expected_cursor = None;
-                return Err(cancel_outcome());
+                return cancel_outcome();
             }
             if let Some(cursor) = next_cursor {
                 state.expected_cursor = Some(cursor);
             }
         }
     }
-    Ok(())
-}
 
-async fn capture_and_encode_outcome(
-    cancel: &CancellationToken,
-    backend: &dyn GuiBackend,
-    state: &mut HandsSessionState,
-    cfg: &HandsConfig,
-    screen_size: (u32, u32),
-    started: Instant,
-    is_read_only: bool,
-    settle_budget: Duration,
-    crop_request: Option<(f64, f64, f64, f64)>,
-) -> GuiActionOutcome {
     let settle_expected_cursor = if is_read_only {
         None
     } else {
@@ -692,155 +722,6 @@ async fn capture_and_encode_outcome(
         mime_type: "image/jpeg".to_owned(),
         crop_region,
     })
-}
-
-/// Executes a single atomic desktop action and returns the resulting JPEG frame
-/// and diff metadata. Pointer coordinates use `image_pixels` against the encoded
-/// full-screen dimensions (`max_width_px`).
-pub async fn execute_gui_action(
-    cancel: &CancellationToken,
-    backend: &dyn GuiBackend,
-    state: &mut HandsSessionState,
-    action: HandsAction,
-    cfg: &HandsConfig,
-) -> GuiActionOutcome {
-    let started = Instant::now();
-    let screen_size = backend.screen_size();
-    let encoded_size = state
-        .last_frame
-        .as_ref()
-        .map(|f| encoded_dims_for((f.width, f.height), cfg.max_width_px))
-        .unwrap_or_else(|| encoded_dims_for(screen_size, cfg.max_width_px));
-
-    if cancel.is_cancelled() {
-        state.expected_cursor = None;
-        return cancel_outcome();
-    }
-
-    let is_read_only = matches!(action, HandsAction::Screenshot | HandsAction::Crop { .. });
-    if !is_read_only
-        && let Some(reason) =
-            check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
-    {
-        state.expected_cursor = None;
-        return GuiActionOutcome::aborted_by_user(reason);
-    }
-
-    let crop_request = match &action {
-        HandsAction::Crop {
-            x,
-            y,
-            width,
-            height,
-        } => Some((*x, *y, *width, *height)),
-        _ => None,
-    };
-
-    let PreparedAction {
-        op,
-        next_cursor,
-        settle_budget,
-    } = match prepare_hands_action(action, encoded_size, screen_size, cfg) {
-        Ok(p) => p,
-        Err(msg) => return GuiActionOutcome::failed(msg, false),
-    };
-
-    if let Err(outcome) = run_prepared_op(cancel, backend, state, op, next_cursor).await {
-        return outcome;
-    }
-
-    capture_and_encode_outcome(
-        cancel,
-        backend,
-        state,
-        cfg,
-        screen_size,
-        started,
-        is_read_only,
-        settle_budget,
-        crop_request,
-    )
-    .await
-}
-
-/// Validates all input steps upfront, executes them sequentially without
-/// intermediate screenshot captures, and returns one settled JPEG frame at the end.
-pub async fn execute_gui_steps(
-    cancel: &CancellationToken,
-    backend: &dyn GuiBackend,
-    state: &mut HandsSessionState,
-    steps: Vec<HandsAction>,
-    cfg: &HandsConfig,
-) -> GuiActionOutcome {
-    let started = Instant::now();
-    if steps.is_empty() {
-        return GuiActionOutcome::failed("run_steps requires at least 1 step", false);
-    }
-    if steps.len() > MAX_RUN_STEPS {
-        return GuiActionOutcome::failed(
-            format!("run_steps accepts at most {MAX_RUN_STEPS} steps (got {})", steps.len()),
-            false,
-        );
-    }
-
-    let screen_size = backend.screen_size();
-    let encoded_size = state
-        .last_frame
-        .as_ref()
-        .map(|f| encoded_dims_for((f.width, f.height), cfg.max_width_px))
-        .unwrap_or_else(|| encoded_dims_for(screen_size, cfg.max_width_px));
-
-    let mut prepared = Vec::with_capacity(steps.len());
-    for (idx, action) in steps.into_iter().enumerate() {
-        if matches!(action, HandsAction::Screenshot | HandsAction::Crop { .. }) {
-            return GuiActionOutcome::failed(
-                format!("step {idx}: screenshot and crop are not allowed inside run_steps"),
-                false,
-            );
-        }
-        match prepare_hands_action(action, encoded_size, screen_size, cfg) {
-            Ok(p) => prepared.push(p),
-            Err(msg) => return GuiActionOutcome::failed(format!("step {idx}: {msg}"), false),
-        }
-    }
-
-    let mut last_settle_budget = Duration::from_millis(cfg.click_settle_ms);
-    for (idx, step) in prepared.into_iter().enumerate() {
-        if cancel.is_cancelled() {
-            state.expected_cursor = None;
-            return cancel_outcome();
-        }
-        if let Some(reason) =
-            check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
-        {
-            state.expected_cursor = None;
-            return GuiActionOutcome::aborted_by_user(reason);
-        }
-        last_settle_budget = step.settle_budget;
-        if let Err(outcome) =
-            run_prepared_op(cancel, backend, state, step.op, step.next_cursor).await
-        {
-            return match outcome {
-                GuiActionOutcome::Failed { error, retryable } => {
-                    GuiActionOutcome::failed(format!("step {idx}: {error}"), retryable)
-                }
-                other => other,
-            };
-        }
-    }
-
-    capture_and_encode_outcome(
-        cancel,
-        backend,
-        state,
-        cfg,
-        screen_size,
-        started,
-        false,
-        last_settle_budget,
-        None,
-    )
-    .await
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1689,171 +1570,5 @@ mod tests {
             *events.lock().unwrap(),
             vec!["action_press", "action_release", "type_press", "type_release"]
         );
-    }
-
-    #[tokio::test]
-    async fn execute_gui_steps_runs_all_ops_with_single_final_capture() {
-        let f1 = RawFrame::solid_rgba(64, 36, [10, 10, 10, 255]);
-        let f2 = RawFrame::solid_rgba(64, 36, [200, 100, 50, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1, f2]);
-        let mut state = HandsSessionState::default();
-        let cancel = CancellationToken::new();
-
-        let _ = execute_gui_action(&cancel, &backend, &mut state, HandsAction::Screenshot, &test_cfg()).await;
-        let out = execute_gui_steps(
-            &cancel,
-            &backend,
-            &mut state,
-            vec![
-                HandsAction::Click { x: 10.0, y: 10.0, button: ClickButton::Left, count: 1 },
-                HandsAction::Click { x: 20.0, y: 20.0, button: ClickButton::Left, count: 1 },
-                HandsAction::Type { text: "ok".into() },
-            ],
-            &test_cfg(),
-        )
-        .await;
-        match out {
-            GuiActionOutcome::Ok(res) => assert!(res.changed),
-            other => panic!("expected Ok, got {other:?}"),
-        }
-        assert_eq!(backend.recorded_ops().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn execute_gui_steps_rejects_empty_over_limit_and_invalid_without_side_effects() {
-        let f1 = RawFrame::solid_rgba(64, 36, [10, 10, 10, 255]);
-        let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
-        let mut state = HandsSessionState::default();
-        let cancel = CancellationToken::new();
-
-        let empty = execute_gui_steps(&cancel, &backend, &mut state, vec![], &test_cfg()).await;
-        assert!(matches!(empty, GuiActionOutcome::Failed { retryable: false, .. }));
-
-        let too_many = vec![HandsAction::Wait { ms: 1 }; MAX_RUN_STEPS + 1];
-        let over = execute_gui_steps(&cancel, &backend, &mut state, too_many, &test_cfg()).await;
-        assert!(matches!(over, GuiActionOutcome::Failed { retryable: false, .. }));
-
-        let invalid = execute_gui_steps(
-            &cancel,
-            &backend,
-            &mut state,
-            vec![
-                HandsAction::Click { x: 10.0, y: 10.0, button: ClickButton::Left, count: 1 },
-                HandsAction::Screenshot,
-            ],
-            &test_cfg(),
-        )
-        .await;
-        assert!(matches!(invalid, GuiActionOutcome::Failed { retryable: false, .. }));
-        assert!(backend.recorded_ops().is_empty());
-    }
-
-    #[tokio::test]
-    async fn execute_gui_steps_stops_on_manual_mouse_move_between_steps() {
-        struct MoveAfterFirstClick {
-            ops: Arc<Mutex<Vec<String>>>,
-            cursor: Arc<Mutex<Option<(f64, f64)>>>,
-            frame: RawFrame,
-        }
-        impl GuiBackend for MoveAfterFirstClick {
-            fn screen_size(&self) -> (u32, u32) { (64, 36) }
-            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
-                let f = self.frame.clone();
-                Box::pin(async move { Ok(f) })
-            }
-            fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
-                let ops = self.ops.clone();
-                let cursor = self.cursor.clone();
-                let desc = format!("{op:?}");
-                Box::pin(async move {
-                    ops.lock().unwrap().push(desc);
-                    *cursor.lock().unwrap() = Some((50.0, 50.0));
-                    Ok(())
-                })
-            }
-            fn cursor_pos(&self) -> Option<(f64, f64)> {
-                *self.cursor.lock().unwrap()
-            }
-        }
-
-        let ops = Arc::new(Mutex::new(Vec::new()));
-        let backend = MoveAfterFirstClick {
-            ops: ops.clone(),
-            cursor: Arc::new(Mutex::new(None)),
-            frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
-        };
-        let mut state = HandsSessionState::default();
-        let out = execute_gui_steps(
-            &CancellationToken::new(),
-            &backend,
-            &mut state,
-            vec![
-                HandsAction::Click { x: 10.0, y: 10.0, button: ClickButton::Left, count: 1 },
-                HandsAction::Click { x: 20.0, y: 20.0, button: ClickButton::Left, count: 1 },
-            ],
-            &test_cfg(),
-        )
-        .await;
-        assert!(matches!(
-            out,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::ManualMouseMove,
-                ..
-            }
-        ));
-        assert_eq!(ops.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn execute_gui_steps_stops_on_cancel_token() {
-        let cancel = CancellationToken::new();
-        let ops = Arc::new(Mutex::new(Vec::new()));
-        struct CancelOnFirstClick {
-            cancel: CancellationToken,
-            ops: Arc<Mutex<Vec<String>>>,
-            frame: RawFrame,
-        }
-        impl GuiBackend for CancelOnFirstClick {
-            fn screen_size(&self) -> (u32, u32) { (64, 36) }
-            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
-                let f = self.frame.clone();
-                Box::pin(async move { Ok(f) })
-            }
-            fn execute<'a>(&'a self, op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
-                let cancel = self.cancel.clone();
-                let ops = self.ops.clone();
-                let desc = format!("{op:?}");
-                Box::pin(async move {
-                    ops.lock().unwrap().push(desc);
-                    cancel.cancel();
-                    Ok(())
-                })
-            }
-        }
-        let backend = CancelOnFirstClick {
-            cancel: cancel.clone(),
-            ops: ops.clone(),
-            frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
-        };
-        let mut state = HandsSessionState::default();
-        let out = execute_gui_steps(
-            &cancel,
-            &backend,
-            &mut state,
-            vec![
-                HandsAction::Click { x: 10.0, y: 10.0, button: ClickButton::Left, count: 1 },
-                HandsAction::Click { x: 20.0, y: 20.0, button: ClickButton::Left, count: 1 },
-            ],
-            &test_cfg(),
-        )
-        .await;
-        assert!(matches!(
-            out,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::Cancelled,
-                ..
-            }
-        ));
-        assert_eq!(ops.lock().unwrap().len(), 1);
     }
 }
