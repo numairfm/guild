@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -13,11 +15,13 @@ use crate::hands::DEFAULT_HANDS_MAX_WIDTH_PX;
 pub const DEFAULT_UI_SNAPSHOT_MAX_ELEMENTS: usize = 120;
 pub const MAX_UI_SNAPSHOT_ELEMENTS: usize = 250;
 pub const DEFAULT_A11Y_TIMEOUT_MS: u64 = 1_500;
-pub const PER_APP_A11Y_TIMEOUT_MS: u64 = 250;
+pub const PER_APP_A11Y_TIMEOUT_MS: u64 = 200;
 pub const MAX_A11Y_WALK_NODES: usize = 1_500;
 pub const MAX_A11Y_WALK_DEPTH: usize = 14;
 pub const MAX_WINDOWS_PER_APP: usize = 16;
 pub const MAX_CHILDREN_PER_NODE: usize = 60;
+pub const MAX_VISIBLE_WINDOWS_SUMMARY: usize = 10;
+pub const MAX_UI_ACT_TEXT_BYTES: usize = 16_384;
 pub const MIN_ACTIVE_WINDOW_W: i32 = 120;
 pub const MIN_ACTIVE_WINDOW_H: i32 = 80;
 
@@ -100,6 +104,86 @@ pub fn normalize_role(raw: &str) -> UiRole {
     }
 }
 
+/// Canonical semantic actions supported across Linux AT-SPI, Windows UIA, and macOS AX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiActionKind {
+    Press,
+    Toggle,
+    Focus,
+    SetText,
+}
+
+impl UiActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiActionKind::Press => "press",
+            UiActionKind::Toggle => "toggle",
+            UiActionKind::Focus => "focus",
+            UiActionKind::SetText => "set_text",
+        }
+    }
+}
+
+/// Plain serializable OS target handle stored in `A11ySession` between turns.
+///
+/// Never stores live D-Bus connections, COM objects, or event subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum A11yTargetHandle {
+    LinuxAtspi {
+        bus_name: String,
+        object_path: String,
+    },
+    Mock(String),
+}
+
+/// Ephemeral ref table linking short IDs (`"e1"`, `"e2"`, ...) from the latest
+/// `ui_snapshot` to plain OS target handles for `ui_act`.
+#[derive(Debug, Default)]
+pub struct A11ySession {
+    snapshot_id: u64,
+    holder_id: Option<String>,
+    refs: HashMap<String, A11yTargetHandle>,
+}
+
+impl A11ySession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears stored refs when a different worker/caller uses the session so
+    /// cross-worker refs always fail cleanly with `stale_ref`.
+    pub fn prepare_for_holder(&mut self, holder: &str) {
+        if self.holder_id.as_deref() != Some(holder) {
+            self.refs.clear();
+            self.holder_id = Some(holder.to_owned());
+        }
+    }
+
+    /// Replaces the current ref table with handles from a fresh snapshot and
+    /// returns the new monotonic `snapshot_id`.
+    pub fn record_snapshot(&mut self, handles: Vec<(String, A11yTargetHandle)>) -> u64 {
+        self.snapshot_id = self.snapshot_id.wrapping_add(1).max(1);
+        self.refs.clear();
+        for (ref_id, handle) in handles {
+            self.refs.insert(ref_id, handle);
+        }
+        self.snapshot_id
+    }
+
+    pub fn resolve_ref(&self, ref_id: &str) -> Option<&A11yTargetHandle> {
+        self.refs.get(ref_id)
+    }
+
+    pub fn current_snapshot_id(&self) -> u64 {
+        self.snapshot_id
+    }
+
+    pub fn clear(&mut self) {
+        self.refs.clear();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiWindow {
     pub app: String,
@@ -109,10 +193,23 @@ pub struct UiWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiWindowSummary {
+    pub app: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiElement {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
     pub role: UiRole,
     pub name: String,
-    pub bounds: RectPx,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<RectPx>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub actions: Vec<UiActionKind>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub focused: bool,
 }
@@ -122,8 +219,12 @@ pub struct UiElement {
 pub struct RawWindowCandidate {
     pub app: String,
     pub title: String,
-    pub bounds: RectPx,
+    pub role: String,
+    pub screen_bounds: RectPx,
+    pub window_bounds: RectPx,
     pub active: bool,
+    pub showing: bool,
+    pub visible: bool,
 }
 
 /// Raw OS-reported element before filtering, query matching, and coordinate projection.
@@ -132,14 +233,19 @@ pub struct RawUiElement {
     pub role: UiRole,
     pub name: String,
     pub screen_bounds: RectPx,
+    pub actions: Vec<UiActionKind>,
     pub focused: bool,
+    pub handle: A11yTargetHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSnapshotResult {
+    pub snapshot_id: u64,
     pub status: UiSnapshotStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<UiWindow>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub windows: Vec<UiWindowSummary>,
     pub coord_space: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coord_size: Option<(u32, u32)>,
@@ -153,9 +259,11 @@ pub struct UiSnapshotResult {
 impl UiSnapshotResult {
     pub fn unavailable(hint: impl Into<String>, elapsed_ms: u64) -> Self {
         Self {
+            snapshot_id: 0,
             status: UiSnapshotStatus::Unavailable,
             window: None,
-            coord_space: "screen_pixels",
+            windows: Vec::new(),
+            coord_space: "none",
             coord_size: None,
             elements: Vec::new(),
             truncated: false,
@@ -164,8 +272,11 @@ impl UiSnapshotResult {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn empty_tree(
+        snapshot_id: u64,
         window: Option<UiWindow>,
+        windows: Vec<UiWindowSummary>,
         coord_space: &'static str,
         coord_size: Option<(u32, u32)>,
         truncated: bool,
@@ -173,8 +284,10 @@ impl UiSnapshotResult {
         hint: impl Into<String>,
     ) -> Self {
         Self {
+            snapshot_id,
             status: UiSnapshotStatus::EmptyTree,
             window,
+            windows,
             coord_space,
             coord_size,
             elements: Vec::new(),
@@ -187,6 +300,7 @@ impl UiSnapshotResult {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshotOptions {
+    pub app: Option<String>,
     pub query: Option<String>,
     pub max_elements: usize,
     pub screen_size: Option<(u32, u32)>,
@@ -212,83 +326,307 @@ impl UiSnapshotOptions {
     }
 }
 
-/// Cross-platform read-only accessibility backend seam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiActRequest {
+    pub ref_id: String,
+    pub action: UiActionKind,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiActStatus {
+    Ok,
+    StaleRef,
+    UnsupportedAction,
+    Failed,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActResult {
+    pub status: UiActStatus,
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub action: UiActionKind,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl UiActResult {
+    pub fn ok(ref_id: impl Into<String>, action: UiActionKind, elapsed_ms: u64) -> Self {
+        Self {
+            status: UiActStatus::Ok,
+            ref_id: ref_id.into(),
+            action,
+            elapsed_ms,
+            message: None,
+            hint: None,
+        }
+    }
+
+    pub fn stale_ref(ref_id: impl Into<String>, action: UiActionKind, elapsed_ms: u64) -> Self {
+        Self {
+            status: UiActStatus::StaleRef,
+            ref_id: ref_id.into(),
+            action,
+            elapsed_ms,
+            message: Some("Element ref is stale or unknown.".into()),
+            hint: Some("Call ui_snapshot to obtain fresh element refs.".into()),
+        }
+    }
+
+    pub fn unsupported(
+        ref_id: impl Into<String>,
+        action: UiActionKind,
+        message: impl Into<String>,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            status: UiActStatus::UnsupportedAction,
+            ref_id: ref_id.into(),
+            action,
+            elapsed_ms,
+            message: Some(message.into()),
+            hint: Some("Check the element's actions list or fall back to screenshot/click.".into()),
+        }
+    }
+
+    pub fn failed(
+        ref_id: impl Into<String>,
+        action: UiActionKind,
+        message: impl Into<String>,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            status: UiActStatus::Failed,
+            ref_id: ref_id.into(),
+            action,
+            elapsed_ms,
+            message: Some(message.into()),
+            hint: Some("Call ui_snapshot to refresh UI state or fall back to screenshot.".into()),
+        }
+    }
+
+    pub fn unavailable(
+        ref_id: impl Into<String>,
+        action: UiActionKind,
+        message: impl Into<String>,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            status: UiActStatus::Unavailable,
+            ref_id: ref_id.into(),
+            action,
+            elapsed_ms,
+            message: Some(message.into()),
+            hint: Some("Accessibility backend unavailable; fall back to screenshot/click.".into()),
+        }
+    }
+}
+
+/// Cross-platform semantic accessibility seam (2 methods per OS).
 pub trait A11yBackend: Send + Sync {
     fn snapshot<'a>(
         &'a self,
         options: &'a UiSnapshotOptions,
+        session: &'a mut A11ySession,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, UiSnapshotResult>;
+
+    fn act<'a>(
+        &'a self,
+        req: &'a UiActRequest,
+        session: &'a A11ySession,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, UiActResult>;
+}
+
+/// Identifies non-app shell backdrops and virtual-keyboard helpers that should
+/// never steal window focus selection on Linux/KDE Wayland.
+pub fn is_backdrop_window(app: &str, title: &str, role: &str) -> bool {
+    let app_l = app.trim().to_ascii_lowercase();
+    let title_t = title.trim();
+    let role_l = role.trim().to_ascii_lowercase();
+    role_l == "desktop frame"
+        || app_l == "plasma-keyboard"
+        || title_t.starts_with("Desktop @ ")
+        || (app_l == "plasmashell" && title_t.is_empty())
+}
+
+/// Determines whether OS-reported `CoordType::Screen` coordinates can be trusted
+/// as global display coordinates on Wayland.
+///
+/// Native Wayland floating clients cannot know where the compositor placed them
+/// and report `screen_origin == window_origin == (0, 0)`. We only treat bounds
+/// as globally reliable when:
+/// - `win_screen` differs from `win_local` (XWayland / positioned panels / Windows / macOS), OR
+/// - `win_screen` starts at `(0, 0)` AND matches the known full screen size (fullscreen/maximized).
+pub fn bounds_globally_reliable(
+    win_screen: RectPx,
+    win_local: RectPx,
+    screen_size: Option<(u32, u32)>,
+) -> bool {
+    if win_screen.width <= 0 || win_screen.height <= 0 {
+        return false;
+    }
+    if win_screen.x != win_local.x || win_screen.y != win_local.y {
+        return true;
+    }
+    if win_screen.x == 0 && win_screen.y == 0
+        && let Some((sw, sh)) = screen_size
+    {
+        return win_screen.width >= sw as i32
+            && win_screen.height >= (sh as i32).saturating_sub(80);
+    }
+    false
+}
+
+/// Summarizes up to `MAX_VISIBLE_WINDOWS_SUMMARY` distinct visible non-backdrop windows.
+pub fn summarize_visible_windows(candidates: &[RawWindowCandidate]) -> Vec<UiWindowSummary> {
+    let mut out: Vec<UiWindowSummary> = Vec::new();
+    for c in candidates {
+        if !(c.showing && c.visible)
+            || c.screen_bounds.width <= 0
+            || c.screen_bounds.height <= 0
+            || is_backdrop_window(&c.app, &c.title, &c.role)
+        {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|w| w.app == c.app && w.title == c.title)
+        {
+            existing.active |= c.active;
+            continue;
+        }
+        out.push(UiWindowSummary {
+            app: c.app.clone(),
+            title: c.title.clone(),
+            active: c.active,
+        });
+        if out.len() >= MAX_VISIBLE_WINDOWS_SUMMARY {
+            break;
+        }
+    }
+    out
 }
 
 /// Selects the best target window from OS candidates.
 ///
-/// On KDE Wayland, small helper windows (such as `plasma-keyboard`) can report
-/// `active=true` even when a real application window is visible. Selection prefers:
-/// 1. Largest visible active window at least `120x80`
-/// 2. Largest visible window at least `120x80`
-/// 3. Largest visible window
-pub fn select_best_window(candidates: &[RawWindowCandidate]) -> Option<usize> {
+/// Requires `showing && visible` and excludes shell/wallpaper backdrops.
+/// When `app_filter` is set, matches case-insensitively against app name or
+/// window title (returning `None` if no visible window matches).
+pub fn select_best_window(
+    candidates: &[RawWindowCandidate],
+    app_filter: Option<&str>,
+) -> Option<usize> {
     let area = |c: &RawWindowCandidate| -> i64 {
-        (c.bounds.width.max(0) as i64) * (c.bounds.height.max(0) as i64)
+        (c.screen_bounds.width.max(0) as i64) * (c.screen_bounds.height.max(0) as i64)
     };
-    let visible = |c: &RawWindowCandidate| c.bounds.width > 0 && c.bounds.height > 0;
+    let on_screen = |c: &RawWindowCandidate| {
+        c.showing
+            && c.visible
+            && c.screen_bounds.width > 0
+            && c.screen_bounds.height > 0
+            && !is_backdrop_window(&c.app, &c.title, &c.role)
+    };
     let substantial = |c: &RawWindowCandidate| {
-        c.bounds.width >= MIN_ACTIVE_WINDOW_W && c.bounds.height >= MIN_ACTIVE_WINDOW_H
+        c.screen_bounds.width >= MIN_ACTIVE_WINDOW_W
+            && c.screen_bounds.height >= MIN_ACTIVE_WINDOW_H
     };
+
+    if let Some(needle) = app_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle_l = needle.to_lowercase();
+        let matches_app = |c: &RawWindowCandidate| {
+            c.app.to_lowercase().contains(&needle_l) || c.title.to_lowercase().contains(&needle_l)
+        };
+        return candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| on_screen(c) && matches_app(c) && c.active)
+            .max_by_key(|(_, c)| area(c))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| on_screen(c) && matches_app(c))
+                    .max_by_key(|(_, c)| area(c))
+            })
+            .map(|(idx, _)| idx);
+    }
 
     candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| visible(c) && c.active && substantial(c))
+        .filter(|(_, c)| on_screen(c) && c.active && substantial(c))
         .max_by_key(|(_, c)| area(c))
         .or_else(|| {
             candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| visible(c) && substantial(c))
+                .filter(|(_, c)| on_screen(c) && substantial(c))
                 .max_by_key(|(_, c)| area(c))
         })
         .or_else(|| {
             candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| visible(c))
+                .filter(|(_, c)| on_screen(c))
                 .max_by_key(|(_, c)| area(c))
         })
         .map(|(idx, _)| idx)
 }
 
-/// Projects raw window bounds into `image_pixels` when `screen_size` and `encoded_size`
-/// are known (returning `None` if off-screen), or leaves raw screen bounds when unscaled.
+/// Projects raw window bounds when globally reliable; omits bounds when unreliable.
 pub fn project_window_bounds(
     bounds: RectPx,
     screen_size: Option<(u32, u32)>,
     encoded_size: Option<(u32, u32)>,
+    bounds_reliable: bool,
 ) -> Option<RectPx> {
+    if !bounds_reliable {
+        return None;
+    }
     match (screen_size, encoded_size) {
         (Some(ss), Some(es)) => screen_rect_to_image(bounds, ss, es),
         _ => Some(bounds),
     }
 }
 
+pub struct FilteredElements {
+    pub elements: Vec<UiElement>,
+    pub handles: Vec<(String, A11yTargetHandle)>,
+    pub truncated: bool,
+    pub coord_size: Option<(u32, u32)>,
+    pub coord_space: &'static str,
+}
+
 /// Filters raw elements to visible, meaningful controls matching `query`,
-/// projects bounds into `image_pixels` when display dimensions are known
-/// (otherwise returns `coord_space = "screen_pixels"`), and caps at `max_elements`.
+/// assigns short sequential refs (`"e1"`, `"e2"`, ...), projects bounds only
+/// when `bounds_reliable` is true, and caps at `max_elements`.
 pub fn filter_and_project_elements(
     raw: Vec<RawUiElement>,
     options: &UiSnapshotOptions,
     inferred_screen_size: Option<(u32, u32)>,
-) -> (Vec<UiElement>, bool, Option<(u32, u32)>, &'static str) {
+    bounds_reliable: bool,
+) -> FilteredElements {
     let screen_size = options.screen_size.or(inferred_screen_size);
-    let (encoded_size, coord_space) = match screen_size {
-        Some(ss) => {
-            let es = options
-                .encoded_size
-                .unwrap_or_else(|| encoded_size_for_screen(ss, options.effective_max_width_px()));
-            (Some(es), "image_pixels")
+    let (encoded_size, coord_space) = if !bounds_reliable {
+        (None, "none")
+    } else {
+        match screen_size {
+            Some(ss) => {
+                let es = options.encoded_size.unwrap_or_else(|| {
+                    encoded_size_for_screen(ss, options.effective_max_width_px())
+                });
+                (Some(es), "image_pixels")
+            }
+            None => (None, "screen_pixels"),
         }
-        None => (None, "screen_pixels"),
     };
     let max_elements = options.effective_max_elements();
     let query_lower = options
@@ -298,7 +636,8 @@ pub fn filter_and_project_elements(
         .filter(|q| !q.is_empty())
         .map(str::to_lowercase);
 
-    let mut out = Vec::new();
+    let mut elements = Vec::new();
+    let mut handles = Vec::new();
     let mut truncated = false;
 
     for el in raw {
@@ -307,7 +646,10 @@ pub fn filter_and_project_elements(
         if !keep_role {
             continue;
         }
-        if el.screen_bounds.width <= 0 || el.screen_bounds.height <= 0 {
+        // Keep actionable elements even when bounds are unavailable on Wayland;
+        // drop non-actionable zero-size hidden widgets.
+        let has_area = el.screen_bounds.width > 0 && el.screen_bounds.height > 0;
+        if !has_area && el.actions.is_empty() {
             continue;
         }
         if let Some(ref q) = query_lower {
@@ -317,27 +659,42 @@ pub fn filter_and_project_elements(
                 continue;
             }
         }
-        let bounds = match (screen_size, encoded_size) {
-            (Some(ss), Some(es)) => match screen_rect_to_image(el.screen_bounds, ss, es) {
-                Some(r) => r,
-                None => continue,
-            },
-            _ => el.screen_bounds,
+        let bounds = if !bounds_reliable || !has_area {
+            None
+        } else {
+            match (screen_size, encoded_size) {
+                (Some(ss), Some(es)) => match screen_rect_to_image(el.screen_bounds, ss, es) {
+                    Some(r) => Some(r),
+                    None if el.actions.is_empty() => continue,
+                    None => None,
+                },
+                _ => Some(el.screen_bounds),
+            }
         };
 
-        if out.len() >= max_elements {
+        if elements.len() >= max_elements {
             truncated = true;
             break;
         }
-        out.push(UiElement {
+        let ref_id = format!("e{}", elements.len() + 1);
+        handles.push((ref_id.clone(), el.handle));
+        elements.push(UiElement {
+            ref_id,
             role: el.role,
             name: trimmed_name.to_owned(),
             bounds,
+            actions: el.actions,
             focused: el.focused,
         });
     }
 
-    (out, truncated, encoded_size, coord_space)
+    FilteredElements {
+        elements,
+        handles,
+        truncated,
+        coord_size: encoded_size,
+        coord_space,
+    }
 }
 
 /// Returns the default platform accessibility backend.
@@ -360,11 +717,29 @@ impl A11yBackend for UnsupportedA11yBackend {
     fn snapshot<'a>(
         &'a self,
         _options: &'a UiSnapshotOptions,
+        session: &'a mut A11ySession,
         _cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, UiSnapshotResult> {
-        Box::pin(async {
+        Box::pin(async move {
+            session.clear();
             UiSnapshotResult::unavailable(
                 "Accessibility tree snapshots are not implemented on this OS; call screenshot instead.",
+                0,
+            )
+        })
+    }
+
+    fn act<'a>(
+        &'a self,
+        req: &'a UiActRequest,
+        _session: &'a A11ySession,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, UiActResult> {
+        Box::pin(async move {
+            UiActResult::unavailable(
+                &req.ref_id,
+                req.action,
+                "Accessibility actions are not implemented on this OS.",
                 0,
             )
         })
@@ -374,9 +749,11 @@ impl A11yBackend for UnsupportedA11yBackend {
 /// Deterministic mock backend for unit and MCP tests.
 #[derive(Debug, Clone)]
 pub struct MockA11yBackend {
-    pub window: Option<RawWindowCandidate>,
+    pub windows: Vec<RawWindowCandidate>,
     pub elements: Vec<RawUiElement>,
     pub screen_size: Option<(u32, u32)>,
+    pub bounds_reliable: bool,
+    pub executed_actions: Arc<Mutex<Vec<(A11yTargetHandle, UiActRequest)>>>,
 }
 
 impl MockA11yBackend {
@@ -386,10 +763,21 @@ impl MockA11yBackend {
         screen_size: Option<(u32, u32)>,
     ) -> Self {
         Self {
-            window,
+            windows: window.into_iter().collect(),
             elements,
             screen_size,
+            bounds_reliable: true,
+            executed_actions: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn with_bounds_reliable(mut self, reliable: bool) -> Self {
+        self.bounds_reliable = reliable;
+        self
+    }
+
+    pub fn recorded_actions(&self) -> Vec<(A11yTargetHandle, UiActRequest)> {
+        self.executed_actions.lock().unwrap().clone()
     }
 }
 
@@ -397,6 +785,7 @@ impl A11yBackend for MockA11yBackend {
     fn snapshot<'a>(
         &'a self,
         options: &'a UiSnapshotOptions,
+        session: &'a mut A11ySession,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, UiSnapshotResult> {
         Box::pin(async move {
@@ -407,35 +796,83 @@ impl A11yBackend for MockA11yBackend {
                     started.elapsed().as_millis() as u64,
                 );
             }
-            let (elements, truncated, coord_size, coord_space) =
-                filter_and_project_elements(self.elements.clone(), options, self.screen_size);
+            let summaries = summarize_visible_windows(&self.windows);
+            let selected = select_best_window(&self.windows, options.app.as_deref())
+                .map(|i| &self.windows[i]);
             let eff_screen_size = options.screen_size.or(self.screen_size);
-            let window = self.window.as_ref().map(|w| UiWindow {
+            let filtered = filter_and_project_elements(
+                self.elements.clone(),
+                options,
+                self.screen_size,
+                self.bounds_reliable,
+            );
+            let snapshot_id = session.record_snapshot(filtered.handles);
+            let window = selected.map(|w| UiWindow {
                 app: w.app.clone(),
                 title: w.title.clone(),
-                bounds: project_window_bounds(w.bounds, eff_screen_size, coord_size),
+                bounds: project_window_bounds(
+                    w.screen_bounds,
+                    eff_screen_size,
+                    filtered.coord_size,
+                    self.bounds_reliable,
+                ),
             });
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            if elements.is_empty() {
+            if selected.is_none() || filtered.elements.is_empty() {
                 return UiSnapshotResult::empty_tree(
+                    snapshot_id,
                     window,
-                    coord_space,
-                    coord_size,
-                    truncated,
+                    summaries,
+                    filtered.coord_space,
+                    filtered.coord_size,
+                    filtered.truncated,
                     elapsed_ms,
                     "App exposed no matching UI elements; call screenshot instead.",
                 );
             }
             UiSnapshotResult {
+                snapshot_id,
                 status: UiSnapshotStatus::Ok,
                 window,
-                coord_space,
-                coord_size,
-                elements,
-                truncated,
+                windows: summaries,
+                coord_space: filtered.coord_space,
+                coord_size: filtered.coord_size,
+                elements: filtered.elements,
+                truncated: filtered.truncated,
                 elapsed_ms,
                 hint: None,
             }
+        })
+    }
+
+    fn act<'a>(
+        &'a self,
+        req: &'a UiActRequest,
+        session: &'a A11ySession,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, UiActResult> {
+        Box::pin(async move {
+            let started = Instant::now();
+            if cancel.is_cancelled() {
+                return UiActResult::unavailable(
+                    &req.ref_id,
+                    req.action,
+                    "ui_act cancelled.",
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            let Some(handle) = session.resolve_ref(&req.ref_id) else {
+                return UiActResult::stale_ref(
+                    &req.ref_id,
+                    req.action,
+                    started.elapsed().as_millis() as u64,
+                );
+            };
+            self.executed_actions
+                .lock()
+                .unwrap()
+                .push((handle.clone(), req.clone()));
+            UiActResult::ok(&req.ref_id, req.action, started.elapsed().as_millis() as u64)
         })
     }
 }
@@ -453,213 +890,202 @@ mod tests {
         }
     }
 
+    fn win(
+        app: &str,
+        title: &str,
+        bounds: RectPx,
+        active: bool,
+        showing: bool,
+        visible: bool,
+    ) -> RawWindowCandidate {
+        RawWindowCandidate {
+            app: app.into(),
+            title: title.into(),
+            role: "frame".into(),
+            screen_bounds: bounds,
+            window_bounds: rect(0, 0, bounds.width, bounds.height),
+            active,
+            showing,
+            visible,
+        }
+    }
+
     #[test]
-    fn select_best_window_ignores_tiny_active_helper() {
+    fn select_best_window_ignores_hidden_helpers_and_desktop_backdrops() {
         let candidates = vec![
-            RawWindowCandidate {
-                app: "plasma-keyboard".into(),
-                title: "".into(),
-                bounds: rect(0, 0, 100, 50),
-                active: true,
-            },
-            RawWindowCandidate {
-                app: "orca-ide".into(),
-                title: "Orca".into(),
-                bounds: rect(0, 0, 1920, 1034),
-                active: true,
-            },
+            win("plasma-keyboard", "", rect(0, 0, 100, 50), true, false, false),
+            win(
+                "plasmashell",
+                "Desktop @ QRect(0,0 1920x1080) ",
+                rect(0, 0, 1920, 1080),
+                false,
+                true,
+                true,
+            ),
+            win("systemsettings", "System Settings", rect(0, 0, 1024, 700), false, true, true),
         ];
-        assert_eq!(select_best_window(&candidates), Some(1));
+        assert_eq!(select_best_window(&candidates, None), Some(2));
+        assert_eq!(select_best_window(&candidates, Some("settings")), Some(2));
+        assert_eq!(select_best_window(&candidates, Some("nonexistent")), None);
+        let summary = summarize_visible_windows(&candidates);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].app, "systemsettings");
     }
 
     #[test]
-    fn select_best_window_falls_back_to_largest_visible() {
-        let candidates = vec![
-            RawWindowCandidate {
-                app: "hidden".into(),
-                title: "".into(),
-                bounds: rect(0, 0, 0, 0),
-                active: true,
-            },
-            RawWindowCandidate {
-                app: "small".into(),
-                title: "Small".into(),
-                bounds: rect(0, 0, 300, 200),
-                active: false,
-            },
-            RawWindowCandidate {
-                app: "main".into(),
-                title: "Main".into(),
-                bounds: rect(0, 0, 1280, 800),
-                active: false,
-            },
-        ];
-        assert_eq!(select_best_window(&candidates), Some(2));
+    fn bounds_globally_reliable_flags_floating_wayland_zero_origin() {
+        // Floating KRunner on Wayland reports S=(0,0) == W=(0,0) and is smaller than screen.
+        assert!(!bounds_globally_reliable(
+            rect(0, 0, 563, 144),
+            rect(0, 0, 563, 144),
+            Some((1920, 1080)),
+        ));
+        assert!(!bounds_globally_reliable(
+            rect(0, 0, 563, 144),
+            rect(0, 0, 563, 144),
+            None,
+        ));
+        // XWayland Chromium reports real screen offset S=(260,134) != W=(0,0).
+        assert!(bounds_globally_reliable(
+            rect(260, 134, 1280, 800),
+            rect(0, 0, 1280, 800),
+            None,
+        ));
+        // Maximized/fullscreen Wayland window matches screen_size.
+        assert!(bounds_globally_reliable(
+            rect(0, 0, 1920, 1034),
+            rect(0, 0, 1920, 1034),
+            Some((1920, 1080)),
+        ));
     }
 
     #[test]
-    fn filter_and_project_drops_zero_bounds_scales_coords_and_truncates() {
-        let raw = vec![
-            RawUiElement {
-                role: UiRole::Button,
-                name: "Zero".into(),
-                screen_bounds: rect(0, 0, 0, 0),
-                focused: false,
-            },
-            RawUiElement {
-                role: UiRole::Button,
-                name: "Save".into(),
-                screen_bounds: rect(960, 540, 150, 60),
-                focused: true,
-            },
-            RawUiElement {
-                role: UiRole::Input,
-                name: "Search".into(),
-                screen_bounds: rect(150, 60, 300, 30),
-                focused: false,
-            },
-        ];
-        let opts = UiSnapshotOptions {
-            query: None,
-            max_elements: 1,
-            screen_size: Some((1920, 1080)),
-            encoded_size: Some((1280, 720)),
-            max_width_px: 1280,
-        };
-        let (els, truncated, coord_size, coord_space) = filter_and_project_elements(raw, &opts, None);
-        assert_eq!(coord_space, "image_pixels");
-        assert_eq!(coord_size, Some((1280, 720)));
-        assert!(truncated);
-        assert_eq!(els.len(), 1);
-        assert_eq!(els[0].name, "Save");
-        assert_eq!(els[0].bounds, rect(640, 360, 100, 40));
-        assert!(els[0].focused);
+    fn filter_and_project_omits_bounds_when_unreliable_but_keeps_refs_and_actions() {
+        let raw = vec![RawUiElement {
+            role: UiRole::Button,
+            name: "Apply".into(),
+            screen_bounds: rect(400, 300, 80, 30),
+            actions: vec![UiActionKind::Press, UiActionKind::Focus],
+            focused: false,
+            handle: A11yTargetHandle::Mock("apply".into()),
+        }];
+        let res = filter_and_project_elements(raw, &UiSnapshotOptions::default(), None, false);
+        assert_eq!(res.coord_space, "none");
+        assert_eq!(res.coord_size, None);
+        assert_eq!(res.elements.len(), 1);
+        assert_eq!(res.elements[0].ref_id, "e1");
+        assert_eq!(res.elements[0].bounds, None);
+        assert_eq!(
+            res.elements[0].actions,
+            vec![UiActionKind::Press, UiActionKind::Focus]
+        );
     }
 
     #[test]
-    fn filter_and_project_filters_by_query_case_insensitive() {
-        let raw = vec![
-            RawUiElement {
-                role: UiRole::Button,
-                name: "Download ZIP".into(),
-                screen_bounds: rect(100, 100, 120, 40),
-                focused: false,
-            },
-            RawUiElement {
-                role: UiRole::Input,
-                name: "Search".into(),
-                screen_bounds: rect(10, 10, 200, 30),
-                focused: false,
-            },
-        ];
-        let opts = UiSnapshotOptions {
-            query: Some("zip".into()),
-            max_elements: 120,
-            screen_size: Some((1280, 720)),
-            encoded_size: Some((1280, 720)),
-            max_width_px: 1280,
-        };
-        let (els, truncated, _, _) = filter_and_project_elements(raw, &opts, None);
-        assert!(!truncated);
-        assert_eq!(els.len(), 1);
-        assert_eq!(els[0].name, "Download ZIP");
-    }
-
-    #[test]
-    fn filter_and_project_matches_snake_case_roles_and_unicode_case() {
+    fn filter_and_project_matches_snake_case_roles_unicode_and_scales() {
         let raw = vec![
             RawUiElement {
                 role: UiRole::MenuItem,
                 name: "Copy".into(),
-                screen_bounds: rect(10, 10, 80, 24),
-                focused: false,
-            },
-            RawUiElement {
-                role: UiRole::ComboBox,
-                name: "Language".into(),
-                screen_bounds: rect(10, 40, 120, 28),
-                focused: false,
+                screen_bounds: rect(960, 540, 150, 60),
+                actions: vec![UiActionKind::Press],
+                focused: true,
+                handle: A11yTargetHandle::Mock("copy".into()),
             },
             RawUiElement {
                 role: UiRole::Button,
                 name: "Übersicht".into(),
-                screen_bounds: rect(10, 80, 100, 30),
+                screen_bounds: rect(150, 60, 300, 30),
+                actions: vec![UiActionKind::Press],
                 focused: false,
+                handle: A11yTargetHandle::Mock("overview".into()),
             },
         ];
-        let base = UiSnapshotOptions {
-            query: None,
+        let opts = UiSnapshotOptions {
+            app: None,
+            query: Some("menu_item".into()),
             max_elements: 120,
-            screen_size: None,
-            encoded_size: None,
-            max_width_px: 1280,
-        };
-        let (els, _, coord_size, coord_space) = filter_and_project_elements(raw.clone(), &base, None);
-        assert_eq!(coord_space, "screen_pixels");
-        assert_eq!(coord_size, None);
-        assert_eq!(els.len(), 3);
-
-        for (q, expected_name) in [
-            ("menu_item", "Copy"),
-            ("combo_box", "Language"),
-            ("übersicht", "Übersicht"),
-        ] {
-            let mut opts = base.clone();
-            opts.query = Some(q.into());
-            let (matched, _, _, _) = filter_and_project_elements(raw.clone(), &opts, None);
-            assert_eq!(matched.len(), 1, "expected 1 match for query '{q}'");
-            assert_eq!(matched[0].name, expected_name);
-        }
-        for q in ["combo_box", "menu_item", "list_item", "spin_button"] {
-            assert_eq!(normalize_role(q).as_str(), q);
-        }
-        let mismatched = UiSnapshotOptions {
-            query: None,
-            max_elements: 120,
-            screen_size: None,
+            screen_size: Some((1920, 1080)),
             encoded_size: Some((1280, 720)),
             max_width_px: 1280,
         };
-        let (_, _, m_size, m_space) = filter_and_project_elements(raw, &mismatched, None);
-        assert_eq!(m_space, "screen_pixels");
-        assert_eq!(m_size, None);
-    }
+        let res = filter_and_project_elements(raw.clone(), &opts, None, true);
+        assert_eq!(res.coord_space, "image_pixels");
+        assert_eq!(res.coord_size, Some((1280, 720)));
+        assert_eq!(res.elements.len(), 1);
+        assert_eq!(res.elements[0].bounds, Some(rect(640, 360, 100, 40)));
 
-    #[test]
-    fn select_best_window_prefers_large_inactive_over_tiny_active_helper() {
-        let candidates = vec![
-            RawWindowCandidate {
-                app: "plasma-keyboard".into(),
-                title: "".into(),
-                bounds: rect(0, 0, 100, 50),
-                active: true,
-            },
-            RawWindowCandidate {
-                app: "orca-ide".into(),
-                title: "Orca".into(),
-                bounds: rect(0, 0, 1920, 1034),
-                active: false,
-            },
-        ];
-        assert_eq!(select_best_window(&candidates), Some(1));
+        let mut u_opts = opts.clone();
+        u_opts.query = Some("übersicht".into());
+        let u_res = filter_and_project_elements(raw, &u_opts, None, true);
+        assert_eq!(u_res.elements.len(), 1);
+        assert_eq!(u_res.elements[0].name, "Übersicht");
+
+        for q in ["combo_box", "menu_item", "list_item", "spin_button"] {
+            assert_eq!(normalize_role(q).as_str(), q);
+        }
     }
 
     #[tokio::test]
-    async fn mock_backend_returns_empty_tree_hint_when_no_elements() {
+    async fn session_invalidates_stale_and_cross_worker_refs() {
         let mock = MockA11yBackend::new(
-            Some(RawWindowCandidate {
-                app: "Chromium".into(),
-                title: "".into(),
-                bounds: rect(0, 0, 1280, 800),
-                active: true,
-            }),
-            vec![],
+            Some(win(
+                "systemsettings",
+                "System Settings",
+                rect(0, 0, 1024, 700),
+                true,
+                true,
+                true,
+            )),
+            vec![RawUiElement {
+                role: UiRole::Button,
+                name: "Apply".into(),
+                screen_bounds: rect(100, 100, 80, 30),
+                actions: vec![UiActionKind::Press],
+                focused: false,
+                handle: A11yTargetHandle::Mock("btn-apply".into()),
+            }],
             Some((1920, 1080)),
         );
-        let res = mock
-            .snapshot(&UiSnapshotOptions::default(), &CancellationToken::new())
+        let cancel = CancellationToken::new();
+        let mut session = A11ySession::new();
+        session.prepare_for_holder("worker-a");
+        let snap = mock
+            .snapshot(&UiSnapshotOptions::default(), &mut session, &cancel)
             .await;
-        assert_eq!(res.status, UiSnapshotStatus::EmptyTree);
-        assert!(res.hint.as_deref().unwrap_or("").contains("screenshot"));
+        assert_eq!(snap.status, UiSnapshotStatus::Ok);
+        assert_eq!(snap.snapshot_id, 1);
+        assert_eq!(snap.elements[0].ref_id, "e1");
+
+        // Acting on valid ref works.
+        let ok = mock
+            .act(
+                &UiActRequest {
+                    ref_id: "e1".into(),
+                    action: UiActionKind::Press,
+                    text: None,
+                },
+                &session,
+                &cancel,
+            )
+            .await;
+        assert_eq!(ok.status, UiActStatus::Ok);
+        assert_eq!(mock.recorded_actions().len(), 1);
+
+        // Switching holder invalidates worker-a's ref -> stale_ref.
+        session.prepare_for_holder("worker-b");
+        let stale = mock
+            .act(
+                &UiActRequest {
+                    ref_id: "e1".into(),
+                    action: UiActionKind::Press,
+                    text: None,
+                },
+                &session,
+                &cancel,
+            )
+            .await;
+        assert_eq!(stale.status, UiActStatus::StaleRef);
+        assert_eq!(mock.recorded_actions().len(), 1);
     }
 }

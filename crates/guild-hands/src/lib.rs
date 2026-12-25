@@ -11,8 +11,9 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub use a11y::{
-    A11yBackend, MockA11yBackend, RawUiElement, RawWindowCandidate, UiElement, UiRole,
-    UiSnapshotOptions, UiSnapshotResult, UiSnapshotStatus, UiWindow, default_a11y_backend,
+    A11yBackend, A11ySession, A11yTargetHandle, MockA11yBackend, RawUiElement, RawWindowCandidate,
+    UiActRequest, UiActResult, UiActStatus, UiActionKind, UiElement, UiRole, UiSnapshotOptions,
+    UiSnapshotResult, UiSnapshotStatus, UiWindow, UiWindowSummary, default_a11y_backend,
 };
 pub use coords::{CoordError, CoordTarget, RectPx, ScreenPx, encoded_size_for_screen, resolve_point, screen_rect_to_image};
 pub use diff::{
@@ -24,5 +25,8 @@ pub use hands::{
     GuiBackendError, HandsAbortReason, HandsAction, HandsConfig, HandsSessionState,
     MockGuiHandsBackend, RecordedHandsOp, ResolvedAction, execute_gui_action,
 };
-pub use tools::{call_tool, is_a11y_tool, parse_action, parse_ui_snapshot_args, tool_definitions};
+pub use tools::{
+    call_tool, is_a11y_tool, parse_action, parse_ui_act_args, parse_ui_snapshot_args,
+    tool_definitions,
+};
 pub use wayland::WaylandPortalBackend;

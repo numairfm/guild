@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::a11y::{DEFAULT_UI_SNAPSHOT_MAX_ELEMENTS, MAX_UI_SNAPSHOT_ELEMENTS};
+use crate::a11y::{
+    DEFAULT_UI_SNAPSHOT_MAX_ELEMENTS, MAX_UI_ACT_TEXT_BYTES, MAX_UI_SNAPSHOT_ELEMENTS,
+    UiActRequest, UiActionKind,
+};
 use crate::hands::{
     ClickButton, GuiActionOutcome, GuiBackend, HandsAction, HandsConfig, HandsSessionState,
     execute_gui_action_with_capture,
@@ -29,22 +32,32 @@ fn req_str(args: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing or invalid string argument '{key}'"))
 }
 
-/// Returns true if `name` is a read-only accessibility tool handled via `A11yBackend`
+/// Returns true if `name` is an accessibility tool handled via `A11yBackend`
 /// rather than `GuiBackend`.
 pub fn is_a11y_tool(name: &str) -> bool {
-    name == "ui_snapshot"
+    matches!(name, "ui_snapshot" | "ui_act")
 }
 
-/// Parses arguments for the `ui_snapshot` accessibility tool.
-pub fn parse_ui_snapshot_args(args: &Value) -> Result<(Option<String>, usize), String> {
+/// Parses arguments for `ui_snapshot`: `(app, query, max_elements)`.
+pub fn parse_ui_snapshot_args(
+    args: &Value,
+) -> Result<(Option<String>, Option<String>, usize), String> {
     let obj = args
         .as_object()
         .ok_or_else(|| "ui_snapshot arguments must be a JSON object".to_owned())?;
     for key in obj.keys() {
-        if key != "query" && key != "max_elements" {
+        if key != "app" && key != "query" && key != "max_elements" {
             return Err(format!("unknown argument '{key}' for ui_snapshot"));
         }
     }
+    let app = match obj.get("app") {
+        None => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("app must be a string".to_owned()),
+    };
     let query = match obj.get("query") {
         None => None,
         Some(Value::String(s)) => {
@@ -68,7 +81,62 @@ pub fn parse_ui_snapshot_args(args: &Value) -> Result<(Option<String>, usize), S
         }
         Some(_) => return Err("max_elements must be an integer".to_owned()),
     };
-    Ok((query, max_elements))
+    Ok((app, query, max_elements))
+}
+
+/// Parses arguments for `ui_act`.
+pub fn parse_ui_act_args(args: &Value) -> Result<UiActRequest, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "ui_act arguments must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if key != "ref" && key != "action" && key != "text" {
+            return Err(format!("unknown argument '{key}' for ui_act"));
+        }
+    }
+    let ref_id = match obj.get("ref") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("ref must be a non-empty string".to_owned());
+            }
+            trimmed.to_owned()
+        }
+        _ => return Err("missing or invalid string argument 'ref'".to_owned()),
+    };
+    let action = match obj.get("action").and_then(Value::as_str) {
+        Some("press") => UiActionKind::Press,
+        Some("toggle") => UiActionKind::Toggle,
+        Some("focus") => UiActionKind::Focus,
+        Some("set_text") => UiActionKind::SetText,
+        Some(other) => return Err(format!("invalid action '{other}' for ui_act")),
+        None => return Err("missing or invalid string argument 'action'".to_owned()),
+    };
+    let text = match (action, obj.get("text")) {
+        (UiActionKind::SetText, Some(Value::String(s))) => {
+            if s.len() > MAX_UI_ACT_TEXT_BYTES {
+                return Err(format!(
+                    "text exceeds {MAX_UI_ACT_TEXT_BYTES} byte limit for ui_act"
+                ));
+            }
+            Some(s.clone())
+        }
+        (UiActionKind::SetText, _) => {
+            return Err("action 'set_text' requires a string argument 'text'".to_owned());
+        }
+        (_, None) => None,
+        (_, Some(_)) => {
+            return Err(format!(
+                "argument 'text' is only valid when action is 'set_text' (got '{}')",
+                action.as_str()
+            ));
+        }
+    };
+    Ok(UiActRequest {
+        ref_id,
+        action,
+        text,
+    })
 }
 
 /// Parses an MCP/JSON tool invocation into a typed `HandsAction`.
@@ -173,13 +241,28 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "ui_snapshot",
-            "description": "Read-only snapshot of the active window's accessibility tree (button/field roles, names, and pixel bounds) without taking a screenshot or popping up a capture dialog. Prefer this before screenshot on standard desktop apps; if status is 'empty_tree' or 'unavailable', fall back to screenshot.",
+            "description": "Read-only accessibility snapshot of a visible desktop app window (returns visible windows[], element refs like 'e1', roles, names, supported semantic actions, and pixel bounds when globally reliable) without taking a screenshot or popping up a capture dialog. Pass app to target a specific open window; if status is 'empty_tree' or 'unavailable', fall back to screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "app": { "type": "string", "description": "Optional case-insensitive app name or window title filter (e.g. 'System Settings')." },
                     "query": { "type": "string", "description": "Optional case-insensitive filter matching element name or role." },
                     "max_elements": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Maximum elements to return (default 120, max 250)." }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ui_act",
+            "description": "Execute a coordinate-free semantic accessibility action (press, toggle, focus, set_text) on an element ref returned by the latest ui_snapshot. Works on floating Wayland windows without needing mouse coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "Element ref ID from the latest ui_snapshot (e.g. 'e1')." },
+                    "action": { "type": "string", "enum": ["press", "toggle", "focus", "set_text"], "description": "Semantic action to execute." },
+                    "text": { "type": "string", "description": "Text to set (required for set_text, forbidden for other actions)." }
+                },
+                "required": ["ref", "action"],
                 "additionalProperties": false
             }
         },
@@ -326,7 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_definitions_exposes_all_ten_tools_with_schemas() {
+    fn tool_definitions_exposes_all_eleven_tools_with_schemas() {
         let defs = tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be an array");
         let names: Vec<&str> = arr
@@ -337,6 +420,7 @@ mod tests {
             names,
             vec![
                 "ui_snapshot",
+                "ui_act",
                 "screenshot",
                 "crop",
                 "click",
@@ -364,10 +448,36 @@ mod tests {
         assert!(parse_ui_snapshot_args(&json!({"max_elements": 999})).is_err());
         assert!(parse_ui_snapshot_args(&json!({"query": 123})).is_err());
         assert!(parse_ui_snapshot_args(&json!({"query": null})).is_err());
+        assert!(parse_ui_snapshot_args(&json!({"app": null})).is_err());
         assert!(parse_ui_snapshot_args(&json!({"max_elements": null})).is_err());
         assert_eq!(
-            parse_ui_snapshot_args(&json!({"query": "save", "max_elements": 20})).unwrap(),
-            (Some("save".into()), 20)
+            parse_ui_snapshot_args(&json!({"app": "System Settings", "query": "save", "max_elements": 20})).unwrap(),
+            (Some("System Settings".into()), Some("save".into()), 20)
+        );
+    }
+
+    #[test]
+    fn parse_ui_act_args_enforces_strict_schema_and_text_rules() {
+        assert!(parse_ui_act_args(&json!("str")).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "", "action": "press"})).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "click"})).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "press", "text": "x"})).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "set_text"})).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "set_text", "text": null})).is_err());
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "press", "extra": 1})).is_err());
+        let huge = "a".repeat(MAX_UI_ACT_TEXT_BYTES + 1);
+        assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "set_text", "text": huge})).is_err());
+
+        let parsed =
+            parse_ui_act_args(&json!({"ref": "e2", "action": "set_text", "text": "hello"}))
+                .unwrap();
+        assert_eq!(
+            parsed,
+            UiActRequest {
+                ref_id: "e2".into(),
+                action: UiActionKind::SetText,
+                text: Some("hello".into()),
+            }
         );
     }
 
@@ -376,8 +486,12 @@ mod tests {
         let defs = tool_definitions();
         for tool in defs.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
-            if is_a11y_tool(name) {
+            if name == "ui_snapshot" {
                 assert!(parse_ui_snapshot_args(&json!({})).is_ok());
+                continue;
+            }
+            if name == "ui_act" {
+                assert!(parse_ui_act_args(&json!({"ref": "e1", "action": "press"})).is_ok());
                 continue;
             }
             let err = parse_action(name, &json!({})).err();

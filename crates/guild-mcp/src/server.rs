@@ -2,9 +2,11 @@ use std::path::PathBuf;
 
 use guild_hands::BoxFuture;
 use guild_hands::WaylandPortalBackend;
-use guild_hands::a11y::{A11yBackend, UiSnapshotOptions, default_a11y_backend};
+use guild_hands::a11y::{A11yBackend, A11ySession, UiSnapshotOptions, default_a11y_backend};
 use guild_hands::hands::{GuiActionOutcome, GuiBackend, HandsConfig, HandsSessionState};
-use guild_hands::{call_tool, is_a11y_tool, parse_ui_snapshot_args, tool_definitions};
+use guild_hands::{
+    call_tool, is_a11y_tool, parse_ui_act_args, parse_ui_snapshot_args, tool_definitions,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -84,6 +86,7 @@ impl BackendProvider for WaylandPortalProvider {
 pub struct McpServer<P: BackendProvider> {
     provider: P,
     a11y: Box<dyn A11yBackend>,
+    a11y_session: A11ySession,
     state: HandsSessionState,
     config: HandsConfig,
     cancel: CancellationToken,
@@ -94,6 +97,7 @@ impl<P: BackendProvider> McpServer<P> {
         Self {
             provider,
             a11y: default_a11y_backend(),
+            a11y_session: A11ySession::new(),
             state: HandsSessionState::default(),
             config,
             cancel,
@@ -197,37 +201,58 @@ impl<P: BackendProvider> McpServer<P> {
         };
 
         if is_a11y_tool(name) {
-            let (query, max_elements) = match parse_ui_snapshot_args(&args) {
-                Ok(parsed) => parsed,
-                Err(msg) => {
-                    return Ok(json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
-                    }));
-                }
-            };
-            let screen_size = self
-                .state
-                .last_frame
-                .as_ref()
-                .map(|f| (f.width, f.height));
-            let encoded_size = screen_size
-                .map(|s| guild_hands::encoded_size_for_screen(s, self.config.max_width_px));
-            let opts = UiSnapshotOptions {
-                query,
-                max_elements,
-                screen_size,
-                encoded_size,
-                max_width_px: self.config.max_width_px,
-            };
-            let res = self.a11y.snapshot(&opts, &self.cancel).await;
-            return Ok(json!({
-                "isError": false,
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string(&res).unwrap_or_default(),
-                }],
-            }));
+            if name == "ui_snapshot" {
+                let (app, query, max_elements) = match parse_ui_snapshot_args(&args) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        return Ok(json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
+                        }));
+                    }
+                };
+                let screen_size = self.state.last_frame.as_ref().map(|f| (f.width, f.height));
+                let encoded_size = screen_size
+                    .map(|s| guild_hands::encoded_size_for_screen(s, self.config.max_width_px));
+                let opts = UiSnapshotOptions {
+                    app,
+                    query,
+                    max_elements,
+                    screen_size,
+                    encoded_size,
+                    max_width_px: self.config.max_width_px,
+                };
+                let res = self
+                    .a11y
+                    .snapshot(&opts, &mut self.a11y_session, &self.cancel)
+                    .await;
+                return Ok(json!({
+                    "isError": false,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&res).unwrap_or_default(),
+                    }],
+                }));
+            }
+            if name == "ui_act" {
+                let req = match parse_ui_act_args(&args) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        return Ok(json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
+                        }));
+                    }
+                };
+                let res = self.a11y.act(&req, &self.a11y_session, &self.cancel).await;
+                return Ok(json!({
+                    "isError": false,
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&res).unwrap_or_default(),
+                    }],
+                }));
+            }
         }
 
         let outcome = match self.provider.ensure_connected().await {
@@ -380,12 +405,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_ui_snapshot_skips_portal_connection() {
+    async fn stdio_ui_snapshot_and_ui_act_skip_portal_connection() {
         struct PanicProvider;
         impl BackendProvider for PanicProvider {
             type Backend = MockGuiHandsBackend;
             fn ensure_connected(&mut self) -> BoxFuture<'_, Result<&Self::Backend, String>> {
-                panic!("ui_snapshot must never connect the portal backend");
+                panic!("a11y tools must never connect the portal backend");
             }
         }
 
@@ -393,13 +418,22 @@ mod tests {
             Some(guild_hands::RawWindowCandidate {
                 app: "krunner".into(),
                 title: "KRunner".into(),
-                bounds: guild_hands::RectPx {
+                role: "frame".into(),
+                screen_bounds: guild_hands::RectPx {
+                    x: 0,
+                    y: 0,
+                    width: 563,
+                    height: 144,
+                },
+                window_bounds: guild_hands::RectPx {
                     x: 0,
                     y: 0,
                     width: 563,
                     height: 144,
                 },
                 active: true,
+                showing: true,
+                visible: true,
             }),
             vec![guild_hands::RawUiElement {
                 role: guild_hands::UiRole::Input,
@@ -410,7 +444,12 @@ mod tests {
                     width: 450,
                     height: 30,
                 },
+                actions: vec![
+                    guild_hands::UiActionKind::SetText,
+                    guild_hands::UiActionKind::Focus,
+                ],
                 focused: true,
+                handle: guild_hands::A11yTargetHandle::Mock("krunner-search".into()),
             }],
             Some((1920, 1080)),
         );
@@ -429,7 +468,31 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(parsed["status"], "ok");
-        assert_eq!(parsed["coord_space"], "image_pixels");
+        assert_eq!(parsed["snapshot_id"], 1);
+        assert_eq!(parsed["elements"][0]["ref"], "e1");
         assert_eq!(parsed["elements"][0]["name"], "Search");
+
+        let act = server
+            .handle_raw_line(
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_act","arguments":{"ref":"e1","action":"set_text","text":"firefox"}}})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(act["result"]["isError"], false);
+        let act_json: Value =
+            serde_json::from_str(act["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(act_json["status"], "ok");
+
+        let stale = server
+            .handle_raw_line(
+                &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_act","arguments":{"ref":"e999","action":"press"}}})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        let stale_json: Value =
+            serde_json::from_str(stale["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stale_json["status"], "stale_ref");
     }
 }
