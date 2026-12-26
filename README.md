@@ -3,8 +3,8 @@
 Wayland-first desktop control primitives for computer-use agents. Zero LLM dependencies.
 
 `guild` ships two pieces from a single tool catalog:
-- **`guild-hands`** — pure Rust library (`execute_gui_action`, `WaylandPortalBackend`, `tool_definitions`, `call_tool`).
-- **`guild-mcp`** — thin stdio MCP server wrapping `guild-hands` for Claude Code, Cursor, Codex, Antigravity, Pi, or any MCP client with image tool results.
+- **`guild-hands`**: pure Rust library (`WaylandPortalBackend`, `ScreenReader`, `execute_gui_action`, `tool_definitions`, `call_tool`).
+- **`guild-mcp`**: thin stdio MCP server wrapping `guild-hands` for Claude Code, Cursor, Codex, Antigravity, Pi, or any MCP client that supports image tool results.
 
 ## Use as an MCP server
 
@@ -31,7 +31,7 @@ The first call opens the compositor permission dialog once and stores the restor
 
 ```toml
 [dependencies]
-guild-hands = { git = "https://github.com/numairfm/guild", tag = "v0.1.0" }
+guild-hands = { git = "https://github.com/numairfm/guild", tag = "v0.11.0" }
 ```
 
 ```rust
@@ -40,23 +40,28 @@ use tokio_util::sync::CancellationToken;
 
 let tools_json = tool_definitions(); // pass straight to your LLM
 let backend = WaylandPortalBackend::connect("dev.myapp.app", token_path).await?;
+let reader = backend.screen_reader(); // cloneable read-only frame capture on the same portal session
 let mut state = HandsSessionState::default();
 let cancel = CancellationToken::new();
 
 let outcome = call_tool(&cancel, &backend, &mut state, name, &args, &HandsConfig::default()).await;
 ```
 
-## Included tools (9)
+## Tools
 
-`screenshot`, `crop`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`.
+- **Visual & input (8):** `screenshot`, `crop`, `click`, `move`, `drag`, `scroll`, `type`, `key`.
+- **Optional accessibility (2, experimental on Linux):** `ui_snapshot`, `ui_act`.
 
-Every action waits for screen animations to settle (`stable_anchor`) and returns the fresh JPEG frame alongside `frame_id`, `changed`, `changed_pct`, `screen_width`, `screen_height`, and `elapsed_ms`.
+Action tools wait for UI animations to settle (`stable_anchor`) and return the fresh JPEG frame alongside `frame_id`, `changed`, `changed_pct`, `screen_width`, `screen_height`, and `elapsed_ms`. Pass `screenshot: false` on mutating calls to skip capture during predictable batches.
+
+`ScreenReader` shares the same single portal session with `WaylandPortalBackend` so read-only `screenshot` and `crop` calls never touch pointer/keyboard state or block behind input calls. `is_read_only_gui_tool` exposes the canonical split for host apps.
 
 ## Safety
 
-- Cancel-safe input release (held mouse buttons and keys are released cleanly on abort).
-- `ManualMouseMove` aborts immediately when the user physically moves the pointer.
-- Scroll ticks are clamped to `+/-50` and waits to `10,000ms`.
+- Cancel-safe input release (held mouse buttons and keys are released cleanly on abort, including mid-type and mid-sleep).
+- `ManualMouseMove` aborts immediately when the user physically moves the pointer (`12px` default tolerance).
+- Scroll ticks are clamped to `+/-50`.
+- `crop` is stateless: pointer coordinates always remain in full-screen coordinates.
 - Global abort shortcuts and multi-worker locking stay strictly in the host app.
 
 ## Local side-by-side development
