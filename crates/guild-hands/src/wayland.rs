@@ -28,10 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BoxFuture;
 use crate::diff::RawFrame;
-use crate::eis_input::EisInput;
+use crate::eis_input::{EisInput, PointerTarget};
 use crate::hands::{BackendOp, ClickButton, GuiBackend, GuiBackendError, ResolvedAction};
 use crate::keymap::{
-    XK_SHIFT_L, char_to_keysym, send_key_chord, send_key_events_with_cancel,
+    XK_ALT_L, XK_CONTROL_L, XK_SHIFT_L, XK_SPACE, XK_SUPER_L, char_to_keysym, send_key_chord,
+    send_key_events_with_cancel,
 };
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -215,6 +216,11 @@ impl WaylandPortalBackend {
             let (stream_index, selected_stream) = select_stream(streams, 0)?;
             let stream_node_id = selected_stream.pipe_wire_node_id();
             let portal_size = selected_stream.size();
+            let pointer_target = PointerTarget {
+                mapping_id: selected_stream.mapping_id().map(str::to_owned),
+                position: selected_stream.position(),
+                stream_size: positive_portal_size(portal_size).unwrap_or((0, 0)),
+            };
 
             let eis_fd = rd
                 .connect_to_eis(&session, Default::default())
@@ -222,7 +228,7 @@ impl WaylandPortalBackend {
                 .map_err(|err| {
                     GuiBackendError::Input(format!("connect_to_eis failed: {err}"))
                 })?;
-            let eis = Arc::new(EisInput::connect(eis_fd).await?);
+            let eis = Arc::new(EisInput::connect(eis_fd, pointer_target).await?);
 
             let pw_fd = sc
                 .open_pipe_wire_remote(&session, Default::default())
@@ -278,11 +284,13 @@ impl WaylandPortalBackend {
             let logical_size = match resolve_stream_size(portal_size, negotiated_size) {
                 Ok(sz) => sz,
                 Err(err) => {
+                    eis.close();
                     let _ = quit_tx.send(());
                     let _ = pw_thread.join();
                     return Err(err);
                 }
             };
+            eis.set_stream_size(logical_size);
             if positive_portal_size(portal_size).is_none() {
                 tracing::warn!(
                     stream_index,
@@ -493,30 +501,37 @@ impl WaylandPortalBackend {
         chunk: &str,
         cancel: &CancellationToken,
     ) -> Result<(), GuiBackendError> {
-        type_chars_with_cancel(chunk, cancel, |ch| async move {
+        let normalized = normalize_crlf(chunk);
+        type_chars_with_cancel(&normalized, cancel, |ch| async move {
             let Some(chord) = self.eis.lookup_char(ch) else {
                 tracing::debug!(?ch, "skipping unmappable character in active XKB keymap");
                 return Ok(());
             };
-            if chord.is_dead {
-                tracing::debug!(
-                    ?ch,
-                    keycode = chord.evdev_keycode,
-                    "character resolves to dead key in active XKB keymap"
-                );
-            }
-            let res = send_key_chord(
+            send_key_chord(
                 cancel,
                 &chord,
                 KEY_HOLD_DELAY,
                 KEY_INTER_GAP_DELAY,
                 |kc, state| self.send_evdev_key(kc, state),
             )
-            .await;
-            if !KEY_INTER_GAP_DELAY.is_zero() {
-                tokio::time::sleep(KEY_INTER_GAP_DELAY).await;
+            .await?;
+            // Commit dead-key ASCII characters (`^`, `` ` ``, `~` on DE/ES/Nordic layouts)
+            // by immediately tapping Space so the compositor emits the literal character
+            // instead of composing it with the following letter.
+            if chord.is_dead {
+                sleep_cancelable(cancel, KEY_INTER_GAP_DELAY, "type cancelled").await?;
+                if let Some(space) = self.eis.lookup_keysym(XK_SPACE) {
+                    send_key_chord(
+                        cancel,
+                        &space,
+                        KEY_HOLD_DELAY,
+                        KEY_INTER_GAP_DELAY,
+                        |kc, state| self.send_evdev_key(kc, state),
+                    )
+                    .await?;
+                }
             }
-            res
+            sleep_cancelable(cancel, KEY_INTER_GAP_DELAY, "type cancelled").await
         })
         .await
     }
@@ -551,7 +566,12 @@ impl WaylandPortalBackend {
                     )
                     .await
                 }
-                ResolvedAction::Move { x, y } => self.move_pointer_abs(*x, *y).await,
+                ResolvedAction::Move { x, y } => {
+                    if cancel.is_cancelled() {
+                        return Err(GuiBackendError::Input("move cancelled".into()));
+                    }
+                    self.move_pointer_abs(*x, *y).await
+                }
                 ResolvedAction::Drag { x1, y1, x2, y2 } => {
                     run_drag_with_cancel(
                         cancel,
@@ -570,10 +590,10 @@ impl WaylandPortalBackend {
                     .await
                 }
                 ResolvedAction::Key { combo } => {
-                    let (mod_syms, key_sym) = parse_key_combo(combo)?;
+                    let (mod_syms, key_sym, raw_char) = parse_key_combo(combo)?;
                     let mut mod_codes = Vec::with_capacity(mod_syms.len());
-                    for sym in mod_syms {
-                        let code = resolve_modifier_keycode(sym, &self.eis).ok_or_else(|| {
+                    for sym in &mod_syms {
+                        let code = resolve_modifier_keycode(*sym, &self.eis).ok_or_else(|| {
                             GuiBackendError::Input(format!(
                                 "modifier keysym {sym:#x} not found in active XKB keymap for combo '{combo}'"
                             ))
@@ -582,16 +602,35 @@ impl WaylandPortalBackend {
                             mod_codes.push(code);
                         }
                     }
-                    let chord = self.eis.lookup_keysym(key_sym).ok_or_else(|| {
-                        GuiBackendError::Input(format!(
-                            "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
-                        ))
-                    })?;
+                    let chord = if is_standard_modifier_keysym(key_sym) {
+                        let evdev_keycode =
+                            resolve_modifier_keycode(key_sym, &self.eis).ok_or_else(|| {
+                                GuiBackendError::Input(format!(
+                                    "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
+                                ))
+                            })?;
+                        crate::keymap::KeyChord {
+                            evdev_keycode,
+                            mods: Vec::new(),
+                            is_dead: false,
+                        }
+                    } else {
+                        self.eis
+                            .lookup_combo_key(key_sym, raw_char, !mod_syms.is_empty())
+                            .ok_or_else(|| {
+                                GuiBackendError::Input(format!(
+                                    "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
+                                ))
+                            })?
+                    };
                     for &m in &chord.mods {
                         if !mod_codes.contains(&m) {
                             mod_codes.push(m);
                         }
                     }
+                    // Prevent unbalanced duplicate press/release when a combo names the same
+                    // physical key as both modifier and main key (e.g. `shift+shift`).
+                    mod_codes.retain(|&m| m != chord.evdev_keycode);
                     tracing::debug!(
                         combo = %combo,
                         ?mod_codes,
@@ -836,11 +875,38 @@ fn evdev_button_code(button: ClickButton) -> i32 {
     }
 }
 
+fn is_standard_modifier_keysym(keysym: u32) -> bool {
+    matches!(keysym, XK_SHIFT_L | XK_CONTROL_L | XK_ALT_L | XK_SUPER_L)
+}
+
 fn resolve_modifier_keycode(keysym: u32, eis: &EisInput) -> Option<u32> {
     if keysym == XK_SHIFT_L {
         return Some(eis.shift_keycode());
     }
-    eis.lookup_keysym(keysym).map(|c| c.evdev_keycode)
+    eis.modifier_evdev(keysym)
+}
+
+fn normalize_crlf(chunk: &str) -> std::borrow::Cow<'_, str> {
+    if chunk.contains("\r\n") {
+        std::borrow::Cow::Owned(chunk.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(chunk)
+    }
+}
+
+async fn sleep_cancelable(
+    cancel: &CancellationToken,
+    delay: Duration,
+    msg: &'static str,
+) -> Result<(), GuiBackendError> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(GuiBackendError::Input(msg.into())),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
 }
 
 async fn type_chars_with_cancel<F, Fut>(
@@ -957,7 +1023,7 @@ fn select_stream<T>(streams: &[T], preferred_index: usize) -> Result<(usize, &T)
     Ok((preferred_index, stream))
 }
 
-fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
+fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32, Option<char>), GuiBackendError> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
         return Err(GuiBackendError::Input("empty key combo".into()));
@@ -968,6 +1034,11 @@ fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
     } else if let Some(prefix) = trimmed.strip_suffix('+') {
         let prefix = prefix.trim_end();
         if let Some(rest) = prefix.strip_suffix('+') {
+            if rest.trim().is_empty() {
+                return Err(GuiBackendError::Input(format!(
+                    "malformed key combo '{combo}'"
+                )));
+            }
             (rest, "+")
         } else {
             return Err(GuiBackendError::Input(format!(
@@ -975,6 +1046,11 @@ fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
             )));
         }
     } else if let Some((mods, last)) = trimmed.rsplit_once('+') {
+        if mods.trim().is_empty() {
+            return Err(GuiBackendError::Input(format!(
+                "malformed key combo '{combo}'"
+            )));
+        }
         (mods, last.trim())
     } else {
         ("", trimmed)
@@ -987,37 +1063,50 @@ fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
     }
 
     let mut mods = Vec::new();
-    for raw in mods_str.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-        let sym = modifier_keysym(raw).ok_or_else(|| {
-            GuiBackendError::Input(format!("unknown modifier '{raw}' in combo '{combo}'"))
-        })?;
-        mods.push(sym);
+    if !mods_str.is_empty() {
+        for raw in mods_str.split('+').map(str::trim) {
+            if raw.is_empty() {
+                return Err(GuiBackendError::Input(format!(
+                    "malformed modifier in combo '{combo}'"
+                )));
+            }
+            let sym = modifier_keysym(raw).ok_or_else(|| {
+                GuiBackendError::Input(format!("unknown modifier '{raw}' in combo '{combo}'"))
+            })?;
+            mods.push(sym);
+        }
     }
 
     let mut chars = main_raw.chars();
-    let key = match (chars.next(), chars.next()) {
+    let (key, raw_char) = match (chars.next(), chars.next()) {
         (Some(ch), None) => {
             if ch.is_ascii_uppercase() {
                 if !mods.contains(&XK_SHIFT_L) {
                     mods.push(XK_SHIFT_L);
                 }
-                ch.to_ascii_lowercase() as u32
+                let lower = ch.to_ascii_lowercase();
+                (lower as u32, Some(lower))
             } else {
-                char_to_keysym(ch).ok_or_else(|| {
+                let sym = char_to_keysym(ch).ok_or_else(|| {
                     GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
-                })?
+                })?;
+                (sym, Some(ch))
             }
         }
-        _ => named_key_to_keysym(main_raw).ok_or_else(|| {
-            GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
-        })?,
+        _ => {
+            let sym = named_key_to_keysym(main_raw).ok_or_else(|| {
+                GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
+            })?;
+            (sym, None)
+        }
     };
-    if mods.contains(&0xffe3) && mods.contains(&0xffe9) && (0xffbe..=0xffc9).contains(&key) {
+    if mods.contains(&XK_CONTROL_L) && mods.contains(&XK_ALT_L) && (0xffbe..=0xffc9).contains(&key)
+    {
         return Err(GuiBackendError::Input(format!(
             "blocked virtual-terminal switch combo '{combo}'"
         )));
     }
-    Ok((mods, key))
+    Ok((mods, key, raw_char))
 }
 
 fn read_restore_token(path: &Path) -> Option<String> {
@@ -1361,49 +1450,62 @@ mod tests {
 
     #[test]
     fn parse_key_combo_preserves_uppercase_shortcuts_and_direct_keysyms() {
-        let (mods, key) = parse_key_combo("ctrl+S").expect("ctrl+S");
+        let (mods, key, raw) = parse_key_combo("ctrl+S").expect("ctrl+S");
         assert_eq!(mods, vec![0xffe3, XK_SHIFT_L]);
         assert_eq!(key, 's' as u32);
+        assert_eq!(raw, Some('s'));
 
-        let (mods, key) = parse_key_combo("shift+ctrl+S").expect("shift+ctrl+S");
+        let (mods, key, raw) = parse_key_combo("shift+ctrl+S").expect("shift+ctrl+S");
         assert_eq!(mods, vec![XK_SHIFT_L, 0xffe3]);
         assert_eq!(key, 's' as u32);
+        assert_eq!(raw, Some('s'));
 
-        let (mods, key) = parse_key_combo("ctrl+@").expect("ctrl+@");
+        let (mods, key, raw) = parse_key_combo("ctrl+@").expect("ctrl+@");
         assert_eq!(mods, vec![0xffe3]);
         assert_eq!(key, 0x0040);
+        assert_eq!(raw, Some('@'));
 
-        let (mods, key) = parse_key_combo("+").expect("+");
+        let (mods, key, raw) = parse_key_combo("+").expect("+");
         assert!(mods.is_empty());
         assert_eq!(key, 0x002b);
+        assert_eq!(raw, Some('+'));
 
-        let (mods, key) = parse_key_combo("ctrl++").expect("ctrl++");
+        let (mods, key, raw) = parse_key_combo("ctrl++").expect("ctrl++");
         assert_eq!(mods, vec![0xffe3]);
         assert_eq!(key, 0x002b);
+        assert_eq!(raw, Some('+'));
 
-        let (mods, key) = parse_key_combo("ctrl + +").expect("ctrl + +");
+        let (mods, key, raw) = parse_key_combo("ctrl + +").expect("ctrl + +");
         assert_eq!(mods, vec![0xffe3]);
         assert_eq!(key, 0x002b);
+        assert_eq!(raw, Some('+'));
 
         assert_eq!(
             parse_key_combo("ctrl+plus").expect("ctrl+plus"),
-            (vec![0xffe3], 0x002b)
+            (vec![0xffe3], 0x002b, None)
         );
         assert_eq!(
             parse_key_combo("ctrl+equal").expect("ctrl+equal"),
-            (vec![0xffe3], 0x003d)
+            (vec![0xffe3], 0x003d, None)
         );
         assert_eq!(
             parse_key_combo("ctrl+equals").expect("ctrl+equals"),
-            (vec![0xffe3], 0x003d)
+            (vec![0xffe3], 0x003d, None)
         );
         assert_eq!(
             parse_key_combo("ctrl+minus").expect("ctrl+minus"),
-            (vec![0xffe3], 0x002d)
+            (vec![0xffe3], 0x002d, None)
         );
         assert!(parse_key_combo("ctrl+boguskey").is_err());
-
         assert!(parse_key_combo("ctrl+").is_err());
+
+        // Malformed empty/repeated '+' combos must be rejected.
+        for bad in ["++", "+++", "ctrl+++", "+a", "ctrl++a"] {
+            assert!(
+                parse_key_combo(bad).is_err(),
+                "expected malformed combo {bad:?} to error"
+            );
+        }
     }
 
     #[test]
@@ -1433,9 +1535,10 @@ mod tests {
 
     #[tokio::test]
     async fn send_key_combo_orders_ctrl_t_press_and_release_with_delays() {
-        let (mods, key) = parse_key_combo("ctrl+t").expect("parse ctrl+t");
+        let (mods, key, raw) = parse_key_combo("ctrl+t").expect("parse ctrl+t");
         assert_eq!(mods, vec![0xffe3]);
         assert_eq!(key, 't' as u32);
+        assert_eq!(raw, Some('t'));
 
         let hold = Duration::from_millis(16);
         let mod_gap = Duration::from_millis(16);
@@ -1507,27 +1610,51 @@ mod tests {
 
     #[test]
     fn parse_key_combo_maps_standalone_modifiers() {
-        assert_eq!(parse_key_combo("meta").unwrap(), (vec![], 0xffeb));
-        assert_eq!(parse_key_combo("Super").unwrap(), (vec![], 0xffeb));
-        assert_eq!(parse_key_combo("win").unwrap(), (vec![], 0xffeb));
-        assert_eq!(parse_key_combo("ctrl").unwrap(), (vec![], 0xffe3));
-        assert_eq!(parse_key_combo("control").unwrap(), (vec![], 0xffe3));
-        assert_eq!(parse_key_combo("alt").unwrap(), (vec![], 0xffe9));
-        assert_eq!(parse_key_combo("shift").unwrap(), (vec![], XK_SHIFT_L));
+        assert_eq!(parse_key_combo("meta").unwrap(), (vec![], 0xffeb, None));
+        assert_eq!(parse_key_combo("Super").unwrap(), (vec![], 0xffeb, None));
+        assert_eq!(parse_key_combo("win").unwrap(), (vec![], 0xffeb, None));
+        assert_eq!(parse_key_combo("ctrl").unwrap(), (vec![], 0xffe3, None));
+        assert_eq!(parse_key_combo("control").unwrap(), (vec![], 0xffe3, None));
+        assert_eq!(parse_key_combo("alt").unwrap(), (vec![], 0xffe9, None));
+        assert_eq!(parse_key_combo("shift").unwrap(), (vec![], XK_SHIFT_L, None));
     }
 
     #[test]
     fn parse_key_combo_maps_modifiers_and_named_keys() {
-        let (mods, key) = parse_key_combo("ctrl+shift+l").expect("parse combo");
+        let (mods, key, raw) = parse_key_combo("ctrl+shift+l").expect("parse combo");
         assert_eq!(mods, vec![0xffe3, 0xffe1]);
         assert_eq!(key, 'l' as u32);
+        assert_eq!(raw, Some('l'));
 
-        let (mods, key) = parse_key_combo("return").expect("parse return");
+        let (mods, key, raw) = parse_key_combo("return").expect("parse return");
         assert!(mods.is_empty());
         assert_eq!(key, 0xff0d);
+        assert_eq!(raw, None);
 
         assert!(parse_key_combo("bogusmod+a").is_err());
         assert!(parse_key_combo("").is_err());
+    }
+
+    #[test]
+    fn normalize_crlf_collapses_windows_newlines() {
+        assert_eq!(normalize_crlf("a\r\nb\r\n").as_ref(), "a\nb\n");
+        assert_eq!(normalize_crlf("plain\ntext").as_ref(), "plain\ntext");
+    }
+
+    #[tokio::test]
+    async fn sleep_cancelable_returns_immediately_when_cancelled() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let start = Instant::now();
+        let err = sleep_cancelable(&cancel, Duration::from_millis(200), "type cancelled")
+            .await
+            .expect_err("expected immediate cancel");
+        assert!(err.to_string().contains("type cancelled"));
+        assert!(
+            start.elapsed() < Duration::from_millis(25),
+            "sleep did not cancel promptly: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

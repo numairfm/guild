@@ -575,6 +575,7 @@ dependencies = [
  "base64",
  "futures-util",
  "image",
+ "libc",
  "libspa",
  "pipewire",
  "reis",

@@ -7,6 +7,7 @@ pub mod hands;
 #[cfg(target_os = "linux")]
 mod keymap;
 pub mod tools;
+#[cfg(target_os = "linux")]
 pub mod wayland;
 
 use std::future::Future;
@@ -34,4 +35,5 @@ pub use tools::{
     call_tool, is_a11y_tool, is_read_only_gui_tool, parse_action, parse_ui_act_args,
     parse_ui_snapshot_args, tool_definitions,
 };
+#[cfg(target_os = "linux")]
 pub use wayland::{ScreenReader, WaylandPortalBackend};
