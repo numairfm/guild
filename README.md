@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/guild-banner.png" alt="guild" width="100%" />
+</p>
+
 # guild
 
 Wayland-first desktop control primitives for computer-use agents. Zero LLM dependencies.
