@@ -28,7 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BoxFuture;
 use crate::diff::RawFrame;
+use crate::eis_input::EisInput;
 use crate::hands::{BackendOp, ClickButton, GuiBackend, GuiBackendError, ResolvedAction};
+use crate::keymap::{
+    XK_SHIFT_L, char_to_keysym, send_key_chord, send_key_events_with_cancel,
+};
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const FIRST_FRAME_POLL: Duration = Duration::from_millis(20);
@@ -38,7 +42,8 @@ const KEY_INTER_GAP_DELAY: Duration = Duration::from_millis(10);
 const POINTER_MOVE_SETTLE_DELAY: Duration = Duration::from_millis(40);
 const DRAG_SETTLE_DELAY: Duration = POINTER_MOVE_SETTLE_DELAY;
 const CURSOR_POST_INJECT_GRACE: Duration = Duration::from_millis(100);
-const XK_SHIFT_L: i32 = 0xffe1;
+// Discrete scroll step in libei v120 units (one wheel notch = 120).
+const EIS_SCROLL_NOTCH_V120: i32 = 120;
 
 // Linux evdev button codes required by org.freedesktop.portal.RemoteDesktop.NotifyPointerButton.
 const BTN_LEFT: i32 = 0x110;
@@ -110,9 +115,8 @@ async fn wait_for_latest_frame(
 }
 
 pub struct WaylandPortalBackend {
-    rd: RemoteDesktop,
     session: Arc<Session<RemoteDesktop>>,
-    stream_node_id: u32,
+    eis: Arc<EisInput>,
     screen_size: (u32, u32),
     shared: Arc<Mutex<SharedStreamState>>,
     quit_tx: Mutex<Option<pipewire::channel::Sender<()>>>,
@@ -212,10 +216,19 @@ impl WaylandPortalBackend {
             let stream_node_id = selected_stream.pipe_wire_node_id();
             let portal_size = selected_stream.size();
 
+            let eis_fd = rd
+                .connect_to_eis(&session, Default::default())
+                .await
+                .map_err(|err| {
+                    GuiBackendError::Input(format!("connect_to_eis failed: {err}"))
+                })?;
+            let eis = Arc::new(EisInput::connect(eis_fd).await?);
+
             let pw_fd = sc
                 .open_pipe_wire_remote(&session, Default::default())
                 .await
                 .map_err(|err| {
+                    eis.close();
                     GuiBackendError::Capture(format!("open_pipe_wire_remote failed: {err}"))
                 })?;
 
@@ -287,11 +300,11 @@ impl WaylandPortalBackend {
                 "selected ScreenCast stream for GUI worker"
             );
 
-            Ok((stream_node_id, logical_size, shared, quit_tx, pw_thread))
+            Ok((eis, logical_size, shared, quit_tx, pw_thread))
         }
         .await;
 
-        let (stream_node_id, logical_size, shared, quit_tx, pw_thread) = match init_res {
+        let (eis, logical_size, shared, quit_tx, pw_thread) = match init_res {
             Ok(parts) => parts,
             Err(err) => {
                 let _ = session.close().await;
@@ -324,9 +337,8 @@ impl WaylandPortalBackend {
         );
 
         Ok(Self {
-            rd,
             session,
-            stream_node_id,
+            eis,
             screen_size: logical_size,
             shared,
             quit_tx: Mutex::new(Some(quit_tx)),
@@ -353,10 +365,11 @@ impl WaylandPortalBackend {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|h| !h.is_finished());
-        stream_is_healthy(has_err, has_quit_tx, thread_alive)
+        stream_is_healthy(has_err, has_quit_tx, thread_alive) && self.eis.is_healthy()
     }
 
     pub async fn close(self) {
+        self.eis.close();
         self.stop_pipewire();
         if let Err(err) = self.session.close().await {
             tracing::debug!(error = %err, "failed to close RemoteDesktop portal session cleanly");
@@ -403,31 +416,22 @@ impl WaylandPortalBackend {
         let cx = (x as f64).clamp(0.0, max_x);
         let cy = (y as f64).clamp(0.0, max_y);
         self.mark_injected();
-        self.rd
-            .notify_pointer_motion_absolute(
-                &self.session,
-                self.stream_node_id,
-                cx,
-                cy,
-                Default::default(),
-            )
-            .await
-            .map_err(|err| GuiBackendError::Input(format!("pointer motion failed: {err}")))
+        self.eis.motion_absolute(cx, cy).await
     }
 
-    async fn send_keysym_state(
+    async fn send_evdev_key(
         &self,
-        keysym: i32,
+        evdev_keycode: u32,
         state: KeyState,
-    ) -> Result<(), ashpd::Error> {
-        self.rd
-            .notify_keyboard_keysym(&self.session, keysym, state, Default::default())
-            .await
+    ) -> Result<(), GuiBackendError> {
+        let pressed = matches!(state, KeyState::Pressed);
+        self.eis.key(evdev_keycode, pressed).await
     }
 }
 
 impl Drop for WaylandPortalBackend {
     fn drop(&mut self) {
+        self.eis.close();
         self.stop_pipewire();
     }
 }
@@ -490,26 +494,29 @@ impl WaylandPortalBackend {
         cancel: &CancellationToken,
     ) -> Result<(), GuiBackendError> {
         type_chars_with_cancel(chunk, cancel, |ch| async move {
-            let Some((needs_shift, keysym)) = decompose_ascii_shift(ch) else {
-                tracing::debug!(?ch, "skipping unmappable character in type chunk");
+            let Some(chord) = self.eis.lookup_char(ch) else {
+                tracing::debug!(?ch, "skipping unmappable character in active XKB keymap");
                 return Ok(());
             };
-            send_typed_keysym(
-                needs_shift,
-                keysym,
+            if chord.is_dead {
+                tracing::debug!(
+                    ?ch,
+                    keycode = chord.evdev_keycode,
+                    "character resolves to dead key in active XKB keymap"
+                );
+            }
+            let res = send_key_chord(
+                cancel,
+                &chord,
                 KEY_HOLD_DELAY,
                 KEY_INTER_GAP_DELAY,
-                |sym, state| async move {
-                    self.send_keysym_state(sym, state).await.map_err(|err| {
-                        let kind = match state {
-                            KeyState::Pressed => "press",
-                            KeyState::Released => "release",
-                        };
-                        GuiBackendError::Input(format!("keysym {kind} failed: {err}"))
-                    })
-                },
+                |kc, state| self.send_evdev_key(kc, state),
             )
-            .await
+            .await;
+            if !KEY_INTER_GAP_DELAY.is_zero() {
+                tokio::time::sleep(KEY_INTER_GAP_DELAY).await;
+            }
+            res
         })
         .await
     }
@@ -526,7 +533,7 @@ impl WaylandPortalBackend {
                     button,
                     count,
                 } => {
-                    let code = evdev_button_code(*button);
+                    let code = evdev_button_code(*button) as u32;
                     run_click_with_cancel(
                         cancel,
                         (*x, *y),
@@ -535,24 +542,11 @@ impl WaylandPortalBackend {
                         CLICK_HOLD_DELAY,
                         |px, py| self.move_pointer_abs(px, py),
                         |state| async move {
-                            if matches!(state, KeyState::Pressed) {
+                            let pressed = matches!(state, KeyState::Pressed);
+                            if pressed {
                                 self.mark_injected();
                             }
-                            self.rd
-                                .notify_pointer_button(
-                                    &self.session,
-                                    code,
-                                    state,
-                                    Default::default(),
-                                )
-                                .await
-                                .map_err(|err| {
-                                    let kind = match state {
-                                        KeyState::Pressed => "press",
-                                        KeyState::Released => "release",
-                                    };
-                                    GuiBackendError::Input(format!("button {kind} failed: {err}"))
-                                })
+                            self.eis.button(code, pressed).await
                         },
                     )
                     .await
@@ -566,46 +560,51 @@ impl WaylandPortalBackend {
                         DRAG_SETTLE_DELAY,
                         |x, y| self.move_pointer_abs(x, y),
                         |state| async move {
-                            if matches!(state, KeyState::Pressed) {
+                            let pressed = matches!(state, KeyState::Pressed);
+                            if pressed {
                                 self.mark_injected();
                             }
-                            self.rd
-                                .notify_pointer_button(
-                                    &self.session,
-                                    BTN_LEFT,
-                                    state,
-                                    Default::default(),
-                                )
-                                .await
-                                .map_err(|err| {
-                                    let kind = match state {
-                                        KeyState::Pressed => "press",
-                                        KeyState::Released => "release",
-                                    };
-                                    GuiBackendError::Input(format!("drag {kind} failed: {err}"))
-                                })
+                            self.eis.button(BTN_LEFT as u32, pressed).await
                         },
                     )
                     .await
                 }
                 ResolvedAction::Key { combo } => {
-                    let (mods, key) = parse_key_combo(combo)?;
-                    tracing::debug!(combo = %combo, ?mods, key, "sending key combo");
-                    send_key_combo_events(
+                    let (mod_syms, key_sym) = parse_key_combo(combo)?;
+                    let mut mod_codes = Vec::with_capacity(mod_syms.len());
+                    for sym in mod_syms {
+                        let code = resolve_modifier_keycode(sym, &self.eis).ok_or_else(|| {
+                            GuiBackendError::Input(format!(
+                                "modifier keysym {sym:#x} not found in active XKB keymap for combo '{combo}'"
+                            ))
+                        })?;
+                        if !mod_codes.contains(&code) {
+                            mod_codes.push(code);
+                        }
+                    }
+                    let chord = self.eis.lookup_keysym(key_sym).ok_or_else(|| {
+                        GuiBackendError::Input(format!(
+                            "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
+                        ))
+                    })?;
+                    for &m in &chord.mods {
+                        if !mod_codes.contains(&m) {
+                            mod_codes.push(m);
+                        }
+                    }
+                    tracing::debug!(
+                        combo = %combo,
+                        ?mod_codes,
+                        keycode = chord.evdev_keycode,
+                        "sending EIS key combo"
+                    );
+                    send_key_events_with_cancel(
                         cancel,
-                        &mods,
-                        key,
+                        &mod_codes,
+                        chord.evdev_keycode,
                         KEY_HOLD_DELAY,
                         KEY_INTER_GAP_DELAY,
-                        |sym, state| async move {
-                            self.send_keysym_state(sym, state).await.map_err(|err| {
-                                let kind = match state {
-                                    KeyState::Pressed => "press",
-                                    KeyState::Released => "release",
-                                };
-                                GuiBackendError::Input(format!("keysym {kind} failed: {err}"))
-                            })
-                        },
+                        |kc, state| self.send_evdev_key(kc, state),
                     )
                     .await
                 }
@@ -622,21 +621,11 @@ impl WaylandPortalBackend {
                         *dy,
                         |px, py| self.move_pointer_abs(px, py),
                         |axis, step| async move {
-                            self.rd
-                                .notify_pointer_axis_discrete(
-                                    &self.session,
-                                    axis,
-                                    step,
-                                    Default::default(),
-                                )
-                                .await
-                                .map_err(|err| {
-                                    let dir = match axis {
-                                        Axis::Vertical => "vertical",
-                                        Axis::Horizontal => "horizontal",
-                                    };
-                                    GuiBackendError::Input(format!("{dir} scroll failed: {err}"))
-                                })
+                            let (sx, sy) = match axis {
+                                Axis::Vertical => (0, step * EIS_SCROLL_NOTCH_V120),
+                                Axis::Horizontal => (step * EIS_SCROLL_NOTCH_V120, 0),
+                            };
+                            self.eis.scroll_discrete(sx, sy).await
                         },
                     )
                     .await
@@ -847,138 +836,11 @@ fn evdev_button_code(button: ClickButton) -> i32 {
     }
 }
 
-fn decompose_ascii_shift(ch: char) -> Option<(bool, i32)> {
-    if ch.is_ascii_uppercase() {
-        return Some((true, ch.to_ascii_lowercase() as i32));
+fn resolve_modifier_keycode(keysym: u32, eis: &EisInput) -> Option<u32> {
+    if keysym == XK_SHIFT_L {
+        return Some(eis.shift_keycode());
     }
-    let shifted_base = match ch {
-        '!' => Some('1'),
-        '@' => Some('2'),
-        '#' => Some('3'),
-        '$' => Some('4'),
-        '%' => Some('5'),
-        '^' => Some('6'),
-        '&' => Some('7'),
-        '*' => Some('8'),
-        '(' => Some('9'),
-        ')' => Some('0'),
-        '_' => Some('-'),
-        '+' => Some('='),
-        '{' => Some('['),
-        '}' => Some(']'),
-        '|' => Some('\\'),
-        ':' => Some(';'),
-        '"' => Some('\''),
-        '<' => Some(','),
-        '>' => Some('.'),
-        '?' => Some('/'),
-        '~' => Some('`'),
-        _ => None,
-    };
-    if let Some(base) = shifted_base {
-        return Some((true, base as i32));
-    }
-    char_to_keysym(ch).map(|sym| (false, sym))
-}
-
-async fn send_key_combo_events<F, Fut>(
-    cancel: &CancellationToken,
-    mods: &[i32],
-    key: i32,
-    hold: Duration,
-    mod_gap: Duration,
-    mut send: F,
-) -> Result<(), GuiBackendError>
-where
-    F: FnMut(i32, KeyState) -> Fut,
-    Fut: std::future::Future<Output = Result<(), GuiBackendError>>,
-{
-    let mut pressed_mods = Vec::with_capacity(mods.len());
-    let mut key_res = Ok(());
-    for &m in mods {
-        if cancel.is_cancelled() {
-            key_res = Err(GuiBackendError::Input("key cancelled".into()));
-            break;
-        }
-        match send(m, KeyState::Pressed).await {
-            Ok(()) => {
-                pressed_mods.push(m);
-                if !mod_gap.is_zero() {
-                    let cancelled = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => true,
-                        _ = tokio::time::sleep(mod_gap) => false,
-                    };
-                    if cancelled {
-                        key_res = Err(GuiBackendError::Input("key cancelled".into()));
-                        break;
-                    }
-                }
-            }
-            Err(err) => {
-                key_res = Err(err);
-                break;
-            }
-        }
-    }
-    if key_res.is_ok() {
-        if cancel.is_cancelled() {
-            key_res = Err(GuiBackendError::Input("key cancelled".into()));
-        } else {
-            key_res = async {
-                send(key, KeyState::Pressed).await?;
-                let hold_res = if !hold.is_zero() {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err(GuiBackendError::Input("key cancelled".into())),
-                        _ = tokio::time::sleep(hold) => Ok(()),
-                    }
-                } else {
-                    Ok(())
-                };
-                // Unconditionally release the base key even when cancelled during hold.
-                let rel_res = send(key, KeyState::Released).await;
-                match (hold_res, rel_res) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(h), Ok(())) => Err(h),
-                    (Ok(()), Err(r)) => Err(r),
-                    (Err(h), Err(r)) => Err(GuiBackendError::Input(format!("{h}; {r}"))),
-                }
-            }
-            .await;
-        }
-    }
-    if !pressed_mods.is_empty() && key_res.is_ok() && !mod_gap.is_zero() {
-        let cancelled = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => true,
-            _ = tokio::time::sleep(mod_gap) => false,
-        };
-        if cancelled {
-            key_res = Err(GuiBackendError::Input("key cancelled".into()));
-        }
-    }
-    let mut release_err = None;
-    for &m in pressed_mods.iter().rev() {
-        if let Err(err) = send(m, KeyState::Released).await
-            && release_err.is_none()
-        {
-            release_err = Some(err);
-        }
-    }
-    match (key_res, release_err) {
-        (Ok(()), None) => Ok(()),
-        (Ok(()), Some(err)) => Err(err),
-        (Err(tap_err), None) => Err(tap_err),
-        (Err(tap_err), Some(rel_err)) => {
-            tracing::error!(
-                key_error = %tap_err,
-                modifier_release_error = %rel_err,
-                "failed to release modifier after key combo failure"
-            );
-            Err(GuiBackendError::Input(format!("{tap_err}; {rel_err}")))
-        }
-    }
+    eis.lookup_keysym(keysym).map(|c| c.evdev_keycode)
 }
 
 async fn type_chars_with_cancel<F, Fut>(
@@ -1000,71 +862,7 @@ where
     Ok(())
 }
 
-async fn send_typed_keysym<F, Fut>(
-    needs_shift: bool,
-    keysym: i32,
-    hold: Duration,
-    gap: Duration,
-    mut send: F,
-) -> Result<(), GuiBackendError>
-where
-    F: FnMut(i32, KeyState) -> Fut,
-    Fut: std::future::Future<Output = Result<(), GuiBackendError>>,
-{
-    if needs_shift {
-        send(XK_SHIFT_L, KeyState::Pressed).await?;
-        if !gap.is_zero() {
-            tokio::time::sleep(gap).await;
-        }
-    }
-    let tap_res = async {
-        send(keysym, KeyState::Pressed).await?;
-        if !hold.is_zero() {
-            tokio::time::sleep(hold).await;
-        }
-        send(keysym, KeyState::Released).await
-    }
-    .await;
-    let shift_rel = if needs_shift {
-        if tap_res.is_ok() && !gap.is_zero() {
-            tokio::time::sleep(gap).await;
-        }
-        send(XK_SHIFT_L, KeyState::Released).await
-    } else {
-        Ok(())
-    };
-    let res = match (tap_res, shift_rel) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(tap_err), Ok(())) => Err(tap_err),
-        (Ok(()), Err(rel_err)) => Err(rel_err),
-        (Err(tap_err), Err(rel_err)) => {
-            tracing::error!(
-                tap_error = %tap_err,
-                shift_release_error = %rel_err,
-                "failed to release Shift_L after key tap failure"
-            );
-            Err(GuiBackendError::Input(format!("{tap_err}; {rel_err}")))
-        }
-    };
-    if !gap.is_zero() {
-        tokio::time::sleep(gap).await;
-    }
-    res
-}
-
-fn char_to_keysym(ch: char) -> Option<i32> {
-    match ch {
-        '\n' | '\r' => Some(0xff0d), // XK_Return
-        '\t' => Some(0xff09),        // XK_Tab
-        '\u{0008}' => Some(0xff08),  // XK_BackSpace
-        ' '..='~' => Some(ch as i32),
-        '\u{00a0}'..='\u{00ff}' => Some(ch as i32),
-        c if (c as u32) >= 0x100 => Some((0x0100_0000 | (c as u32)) as i32),
-        _ => None,
-    }
-}
-
-fn named_key_to_keysym(name: &str) -> Option<i32> {
+fn named_key_to_keysym(name: &str) -> Option<u32> {
     let lower = name.trim().to_ascii_lowercase();
     let sym = match lower.as_str() {
         "return" | "enter" => 0xff0d,
@@ -1096,6 +894,7 @@ fn named_key_to_keysym(name: &str) -> Option<i32> {
         "f12" => 0xffc9,
         "equal" | "equals" => 0x003d,
         "minus" => 0x002d,
+        "plus" => 0x002b,
         _ => {
             if let Some(mod_sym) = modifier_keysym(&lower) {
                 return Some(mod_sym);
@@ -1111,12 +910,12 @@ fn named_key_to_keysym(name: &str) -> Option<i32> {
     Some(sym)
 }
 
-fn modifier_keysym(name: &str) -> Option<i32> {
+fn modifier_keysym(name: &str) -> Option<u32> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "ctrl" | "control" => Some(0xffe3),        // XK_Control_L
-        "shift" => Some(XK_SHIFT_L),               // XK_Shift_L
-        "alt" => Some(0xffe9),                     // XK_Alt_L
-        "super" | "meta" | "win" => Some(0xffeb),  // XK_Super_L
+        "ctrl" | "control" => Some(0xffe3),       // XK_Control_L
+        "shift" => Some(XK_SHIFT_L),              // XK_Shift_L
+        "alt" => Some(0xffe9),                    // XK_Alt_L
+        "super" | "meta" | "win" => Some(0xffeb), // XK_Super_L
         _ => None,
     }
 }
@@ -1158,7 +957,7 @@ fn select_stream<T>(streams: &[T], preferred_index: usize) -> Result<(usize, &T)
     Ok((preferred_index, stream))
 }
 
-fn parse_key_combo(combo: &str) -> Result<(Vec<i32>, i32), GuiBackendError> {
+fn parse_key_combo(combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
         return Err(GuiBackendError::Input("empty key combo".into()));
@@ -1198,19 +997,16 @@ fn parse_key_combo(combo: &str) -> Result<(Vec<i32>, i32), GuiBackendError> {
     let mut chars = main_raw.chars();
     let key = match (chars.next(), chars.next()) {
         (Some(ch), None) => {
-            let (needs_shift, base_sym) = decompose_ascii_shift(ch).ok_or_else(|| {
-                GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
-            })?;
-            if needs_shift && !mods.contains(&XK_SHIFT_L) {
-                mods.push(XK_SHIFT_L);
+            if ch.is_ascii_uppercase() {
+                if !mods.contains(&XK_SHIFT_L) {
+                    mods.push(XK_SHIFT_L);
+                }
+                ch.to_ascii_lowercase() as u32
+            } else {
+                char_to_keysym(ch).ok_or_else(|| {
+                    GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
+                })?
             }
-            base_sym
-        }
-        _ if main_raw.eq_ignore_ascii_case("plus") => {
-            if !mods.contains(&XK_SHIFT_L) {
-                mods.push(XK_SHIFT_L);
-            }
-            '=' as i32
         }
         _ => named_key_to_keysym(main_raw).ok_or_else(|| {
             GuiBackendError::Input(format!("unknown key '{main_raw}' in combo '{combo}'"))
@@ -1540,273 +1336,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn decompose_ascii_shift_handles_uppercase_symbols_and_passthrough() {
-        assert_eq!(decompose_ascii_shift('A'), Some((true, 'a' as i32)));
-        assert_eq!(decompose_ascii_shift('S'), Some((true, 's' as i32)));
-        assert_eq!(decompose_ascii_shift('Z'), Some((true, 'z' as i32)));
-
-        let shifted_pairs = [
-            ('!', '1'),
-            ('@', '2'),
-            ('#', '3'),
-            ('$', '4'),
-            ('%', '5'),
-            ('^', '6'),
-            ('&', '7'),
-            ('*', '8'),
-            ('(', '9'),
-            (')', '0'),
-            ('_', '-'),
-            ('+', '='),
-            ('{', '['),
-            ('}', ']'),
-            ('|', '\\'),
-            (':', ';'),
-            ('"', '\''),
-            ('<', ','),
-            ('>', '.'),
-            ('?', '/'),
-            ('~', '`'),
-        ];
-        for (shifted, base) in shifted_pairs {
-            assert_eq!(
-                decompose_ascii_shift(shifted),
-                Some((true, base as i32)),
-                "mismatch for {shifted:?}"
-            );
-        }
-
-        assert_eq!(decompose_ascii_shift('a'), Some((false, 'a' as i32)));
-        assert_eq!(decompose_ascii_shift('m'), Some((false, 'm' as i32)));
-        assert_eq!(decompose_ascii_shift('0'), Some((false, '0' as i32)));
-        assert_eq!(decompose_ascii_shift(' '), Some((false, ' ' as i32)));
-        assert_eq!(decompose_ascii_shift('\n'), Some((false, 0xff0d)));
-        assert_eq!(decompose_ascii_shift('\t'), Some((false, 0xff09)));
-        assert_eq!(decompose_ascii_shift('\u{0001}'), None);
-    }
-
-    #[tokio::test]
-    async fn send_typed_keysym_wraps_shift_and_releases_on_error() {
-        let events = std::sync::Arc::new(Mutex::new(Vec::<(i32, KeyState)>::new()));
-
-        // Shifted character presses Shift, taps base key, releases Shift.
-        let ev = events.clone();
-        send_typed_keysym(true, 's' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-            let ev = ev.clone();
-            async move {
-                ev.lock().unwrap().push((sym, st));
-                Ok(())
-            }
-        })
-        .await
-        .expect("shifted tap");
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                (XK_SHIFT_L, KeyState::Pressed),
-                ('s' as i32, KeyState::Pressed),
-                ('s' as i32, KeyState::Released),
-                (XK_SHIFT_L, KeyState::Released),
-            ]
-        );
-
-        // Unshifted character does not touch Shift.
-        events.lock().unwrap().clear();
-        let ev = events.clone();
-        send_typed_keysym(false, 't' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-            let ev = ev.clone();
-            async move {
-                ev.lock().unwrap().push((sym, st));
-                Ok(())
-            }
-        })
-        .await
-        .expect("unshifted tap");
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                ('t' as i32, KeyState::Pressed),
-                ('t' as i32, KeyState::Released),
-            ]
-        );
-
-        // Error during base key press still releases Shift.
-        events.lock().unwrap().clear();
-        let ev = events.clone();
-        let res =
-            send_typed_keysym(true, 's' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-                let ev = ev.clone();
-                async move {
-                    ev.lock().unwrap().push((sym, st));
-                    if sym == 's' as i32 && st == KeyState::Pressed {
-                        return Err(GuiBackendError::Input("injected press failure".into()));
-                    }
-                    Ok(())
-                }
-            })
-            .await;
-        assert!(res.is_err());
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                (XK_SHIFT_L, KeyState::Pressed),
-                ('s' as i32, KeyState::Pressed),
-                (XK_SHIFT_L, KeyState::Released),
-            ]
-        );
-
-        // Error during base key release still releases Shift.
-        events.lock().unwrap().clear();
-        let ev = events.clone();
-        let res =
-            send_typed_keysym(true, 's' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-                let ev = ev.clone();
-                async move {
-                    ev.lock().unwrap().push((sym, st));
-                    if sym == 's' as i32 && st == KeyState::Released {
-                        return Err(GuiBackendError::Input("injected release failure".into()));
-                    }
-                    Ok(())
-                }
-            })
-            .await;
-        assert!(res.is_err());
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                (XK_SHIFT_L, KeyState::Pressed),
-                ('s' as i32, KeyState::Pressed),
-                ('s' as i32, KeyState::Released),
-                (XK_SHIFT_L, KeyState::Released),
-            ]
-        );
-
-        // Error during Shift press returns immediately without releasing.
-        events.lock().unwrap().clear();
-        let ev = events.clone();
-        let res =
-            send_typed_keysym(true, 's' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-                let ev = ev.clone();
-                async move {
-                    ev.lock().unwrap().push((sym, st));
-                    Err(GuiBackendError::Input("shift press failure".into()))
-                }
-            })
-            .await;
-        assert!(res.is_err());
-        assert_eq!(*events.lock().unwrap(), vec![(XK_SHIFT_L, KeyState::Pressed)]);
-    }
-
-    #[tokio::test]
-    async fn send_typed_keysym_reports_both_errors_when_tap_and_shift_release_fail() {
-        for fail_on in [KeyState::Pressed, KeyState::Released] {
-            let events = std::sync::Arc::new(Mutex::new(Vec::<(i32, KeyState)>::new()));
-            let ev = events.clone();
-            let res =
-                send_typed_keysym(true, 's' as i32, Duration::ZERO, Duration::ZERO, |sym, st| {
-                    let ev = ev.clone();
-                    async move {
-                        ev.lock().unwrap().push((sym, st));
-                        if sym == 's' as i32 && st == fail_on {
-                            return Err(GuiBackendError::Input(format!("base {fail_on:?} failed")));
-                        }
-                        if sym == XK_SHIFT_L && st == KeyState::Released {
-                            return Err(GuiBackendError::Input("shift release failed".into()));
-                        }
-                        Ok(())
-                    }
-                })
-                .await;
-            let msg = res.expect_err("expected combined error").to_string();
-            assert!(
-                msg.contains(&format!("base {fail_on:?} failed")),
-                "missing tap error in: {msg}"
-            );
-            assert!(
-                msg.contains("shift release failed"),
-                "missing shift release error in: {msg}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn send_typed_keysym_waits_gap_before_shift_release_and_on_error() {
-        let hold = Duration::from_millis(20);
-        let gap = Duration::from_millis(20);
-        let min_delay = Duration::from_millis(14);
-
-        // Happy path: gap waits between base key release and Shift_L release, and after Shift_L release.
-        let t0 = Instant::now();
-        let events = std::sync::Arc::new(Mutex::new(Vec::<(Instant, i32, KeyState)>::new()));
-        let ev = events.clone();
-        send_typed_keysym(true, 's' as i32, hold, gap, |sym, st| {
-            let ev = ev.clone();
-            async move {
-                ev.lock().unwrap().push((Instant::now(), sym, st));
-                Ok(())
-            }
-        })
-        .await
-        .expect("shifted tap");
-        let returned_at = Instant::now();
-        let log = events.lock().unwrap().clone();
-        assert_eq!(log.len(), 4);
-        assert_eq!(
-            (log[0].1, log[0].2),
-            (XK_SHIFT_L, KeyState::Pressed)
-        );
-        assert_eq!((log[1].1, log[1].2), ('s' as i32, KeyState::Pressed));
-        assert_eq!((log[2].1, log[2].2), ('s' as i32, KeyState::Released));
-        assert_eq!((log[3].1, log[3].2), (XK_SHIFT_L, KeyState::Released));
-        assert!(
-            log[1].0.duration_since(log[0].0) >= min_delay,
-            "gap after Shift_L press too short: {:?}",
-            log[1].0.duration_since(log[0].0)
-        );
-        assert!(
-            log[2].0.duration_since(log[1].0) >= min_delay,
-            "hold delay too short: {:?}",
-            log[2].0.duration_since(log[1].0)
-        );
-        assert!(
-            log[3].0.duration_since(log[2].0) >= min_delay,
-            "gap before Shift_L release too short: {:?}",
-            log[3].0.duration_since(log[2].0)
-        );
-        assert!(
-            returned_at.duration_since(log[3].0) >= min_delay,
-            "gap after Shift_L release too short: {:?}",
-            returned_at.duration_since(log[3].0)
-        );
-        assert!(returned_at.duration_since(t0) >= min_delay * 4);
-
-        // Error path: Shift_L released immediately on base press failure, then still waits gap.
-        let events2 = std::sync::Arc::new(Mutex::new(Vec::<(Instant, i32, KeyState)>::new()));
-        let ev2 = events2.clone();
-        let res = send_typed_keysym(true, 's' as i32, hold, gap, |sym, st| {
-            let ev2 = ev2.clone();
-            async move {
-                ev2.lock().unwrap().push((Instant::now(), sym, st));
-                if sym == 's' as i32 && st == KeyState::Pressed {
-                    return Err(GuiBackendError::Input("injected".into()));
-                }
-                Ok(())
-            }
-        })
-        .await;
-        let err_returned_at = Instant::now();
-        assert!(res.is_err());
-        let log2 = events2.lock().unwrap();
-        assert_eq!(log2.len(), 3);
-        assert_eq!((log2[2].1, log2[2].2), (XK_SHIFT_L, KeyState::Released));
-        assert!(
-            err_returned_at.duration_since(log2[2].0) >= min_delay,
-            "post-release gap on error too short: {:?}",
-            err_returned_at.duration_since(log2[2].0)
-        );
-    }
-
     #[tokio::test]
     async fn type_chars_with_cancel_stops_between_characters() {
         let cancel = CancellationToken::new();
@@ -1831,34 +1360,34 @@ mod tests {
     }
 
     #[test]
-    fn parse_key_combo_decomposes_shifted_ascii_and_plus() {
+    fn parse_key_combo_preserves_uppercase_shortcuts_and_direct_keysyms() {
         let (mods, key) = parse_key_combo("ctrl+S").expect("ctrl+S");
         assert_eq!(mods, vec![0xffe3, XK_SHIFT_L]);
-        assert_eq!(key, 's' as i32);
-
-        let (mods, key) = parse_key_combo("shift+!").expect("shift+!");
-        assert_eq!(mods, vec![XK_SHIFT_L]);
-        assert_eq!(key, '1' as i32);
+        assert_eq!(key, 's' as u32);
 
         let (mods, key) = parse_key_combo("shift+ctrl+S").expect("shift+ctrl+S");
         assert_eq!(mods, vec![XK_SHIFT_L, 0xffe3]);
-        assert_eq!(key, 's' as i32);
+        assert_eq!(key, 's' as u32);
+
+        let (mods, key) = parse_key_combo("ctrl+@").expect("ctrl+@");
+        assert_eq!(mods, vec![0xffe3]);
+        assert_eq!(key, 0x0040);
 
         let (mods, key) = parse_key_combo("+").expect("+");
-        assert_eq!(mods, vec![XK_SHIFT_L]);
-        assert_eq!(key, '=' as i32);
+        assert!(mods.is_empty());
+        assert_eq!(key, 0x002b);
 
         let (mods, key) = parse_key_combo("ctrl++").expect("ctrl++");
-        assert_eq!(mods, vec![0xffe3, XK_SHIFT_L]);
-        assert_eq!(key, '=' as i32);
+        assert_eq!(mods, vec![0xffe3]);
+        assert_eq!(key, 0x002b);
 
         let (mods, key) = parse_key_combo("ctrl + +").expect("ctrl + +");
-        assert_eq!(mods, vec![0xffe3, XK_SHIFT_L]);
-        assert_eq!(key, '=' as i32);
+        assert_eq!(mods, vec![0xffe3]);
+        assert_eq!(key, 0x002b);
 
         assert_eq!(
             parse_key_combo("ctrl+plus").expect("ctrl+plus"),
-            parse_key_combo("ctrl++").expect("ctrl++")
+            (vec![0xffe3], 0x002b)
         );
         assert_eq!(
             parse_key_combo("ctrl+equal").expect("ctrl+equal"),
@@ -1906,15 +1435,15 @@ mod tests {
     async fn send_key_combo_orders_ctrl_t_press_and_release_with_delays() {
         let (mods, key) = parse_key_combo("ctrl+t").expect("parse ctrl+t");
         assert_eq!(mods, vec![0xffe3]);
-        assert_eq!(key, 't' as i32);
+        assert_eq!(key, 't' as u32);
 
         let hold = Duration::from_millis(16);
         let mod_gap = Duration::from_millis(16);
         let min_delay = Duration::from_millis(10);
-        let events = std::sync::Arc::new(Mutex::new(Vec::<(Instant, i32, KeyState)>::new()));
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(Instant, u32, KeyState)>::new()));
         let ev = events.clone();
         let cancel = CancellationToken::new();
-        send_key_combo_events(&cancel, &mods, key, hold, mod_gap, |sym, st| {
+        send_key_events_with_cancel(&cancel, &mods, key, hold, mod_gap, |sym, st| {
             let ev = ev.clone();
             async move {
                 ev.lock().unwrap().push((Instant::now(), sym, st));
@@ -1925,13 +1454,13 @@ mod tests {
         .expect("ctrl+t sequence");
 
         let log = events.lock().unwrap().clone();
-        let seq: Vec<(i32, KeyState)> = log.iter().map(|(_, s, st)| (*s, *st)).collect();
+        let seq: Vec<(u32, KeyState)> = log.iter().map(|(_, s, st)| (*s, *st)).collect();
         assert_eq!(
             seq,
             vec![
                 (0xffe3, KeyState::Pressed),
-                ('t' as i32, KeyState::Pressed),
-                ('t' as i32, KeyState::Released),
+                ('t' as u32, KeyState::Pressed),
+                ('t' as u32, KeyState::Released),
                 (0xffe3, KeyState::Released),
             ]
         );
@@ -1940,9 +1469,9 @@ mod tests {
         assert!(log[3].0.duration_since(log[2].0) >= min_delay);
 
         // Modifier is always released even if base key press fails.
-        let events_err = std::sync::Arc::new(Mutex::new(Vec::<(i32, KeyState)>::new()));
+        let events_err = std::sync::Arc::new(Mutex::new(Vec::<(u32, KeyState)>::new()));
         let ev_err = events_err.clone();
-        let res = send_key_combo_events(
+        let res = send_key_events_with_cancel(
             &cancel,
             &mods,
             key,
@@ -1952,7 +1481,7 @@ mod tests {
                 let ev_err = ev_err.clone();
                 async move {
                     ev_err.lock().unwrap().push((sym, st));
-                    if sym == 't' as i32 && st == KeyState::Pressed {
+                    if sym == 't' as u32 && st == KeyState::Pressed {
                         return Err(GuiBackendError::Input("base press failed".into()));
                     }
                     Ok(())
@@ -1965,7 +1494,7 @@ mod tests {
             *events_err.lock().unwrap(),
             vec![
                 (0xffe3, KeyState::Pressed),
-                ('t' as i32, KeyState::Pressed),
+                ('t' as u32, KeyState::Pressed),
                 (0xffe3, KeyState::Released),
             ]
         );
@@ -1991,7 +1520,7 @@ mod tests {
     fn parse_key_combo_maps_modifiers_and_named_keys() {
         let (mods, key) = parse_key_combo("ctrl+shift+l").expect("parse combo");
         assert_eq!(mods, vec![0xffe3, 0xffe1]);
-        assert_eq!(key, 'l' as i32);
+        assert_eq!(key, 'l' as u32);
 
         let (mods, key) = parse_key_combo("return").expect("parse return");
         assert!(mods.is_empty());
@@ -2371,13 +1900,13 @@ mod tests {
         // Cancel after first modifier press: second modifier and base key are not pressed,
         // and the first modifier is still released.
         let cancel = CancellationToken::new();
-        let events = std::sync::Arc::new(Mutex::new(Vec::<(i32, KeyState)>::new()));
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(u32, KeyState)>::new()));
         let ev = events.clone();
         let cancel_cb = cancel.clone();
-        let err = send_key_combo_events(
+        let err = send_key_events_with_cancel(
             &cancel,
             &[0xffe3, XK_SHIFT_L],
-            't' as i32,
+            't' as u32,
             Duration::from_millis(200),
             Duration::from_millis(200),
             move |sym, st| {
@@ -2402,13 +1931,13 @@ mod tests {
 
         // Cancel during base key hold: base key AND modifiers are released in reverse order.
         let cancel2 = CancellationToken::new();
-        let events2 = std::sync::Arc::new(Mutex::new(Vec::<(i32, KeyState)>::new()));
+        let events2 = std::sync::Arc::new(Mutex::new(Vec::<(u32, KeyState)>::new()));
         let ev2 = events2.clone();
         let cancel_cb2 = cancel2.clone();
-        let err2 = send_key_combo_events(
+        let err2 = send_key_events_with_cancel(
             &cancel2,
             &[0xffe3, XK_SHIFT_L],
-            't' as i32,
+            't' as u32,
             Duration::from_millis(200),
             Duration::ZERO,
             move |sym, st| {
@@ -2416,7 +1945,7 @@ mod tests {
                 let cancel_cb2 = cancel_cb2.clone();
                 async move {
                     ev2.lock().unwrap().push((sym, st));
-                    if sym == 't' as i32 && st == KeyState::Pressed {
+                    if sym == 't' as u32 && st == KeyState::Pressed {
                         cancel_cb2.cancel();
                     }
                     Ok(())
@@ -2431,8 +1960,8 @@ mod tests {
             vec![
                 (0xffe3, KeyState::Pressed),
                 (XK_SHIFT_L, KeyState::Pressed),
-                ('t' as i32, KeyState::Pressed),
-                ('t' as i32, KeyState::Released),
+                ('t' as u32, KeyState::Pressed),
+                ('t' as u32, KeyState::Released),
                 (XK_SHIFT_L, KeyState::Released),
                 (0xffe3, KeyState::Released),
             ]

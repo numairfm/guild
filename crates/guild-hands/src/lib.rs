@@ -1,7 +1,11 @@
 pub mod a11y;
 pub mod coords;
 pub mod diff;
+#[cfg(target_os = "linux")]
+mod eis_input;
 pub mod hands;
+#[cfg(target_os = "linux")]
+mod keymap;
 pub mod tools;
 pub mod wayland;
 
