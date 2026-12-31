@@ -6,7 +6,7 @@ use guild_hands::hands::HandsConfig;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::server::{McpServer, WaylandPortalProvider};
+use crate::server::{DefaultPlatformProvider, McpServer};
 
 const DEFAULT_APP_ID: &str = "dev.guild.mcp";
 
@@ -184,7 +184,7 @@ async fn main() {
         cancel_sig.cancel();
     });
 
-    let provider = WaylandPortalProvider::new(cli.app_id, cli.token_path);
+    let provider = DefaultPlatformProvider::new(cli.app_id, cli.token_path);
     let mut server = McpServer::new(provider, config, cancel);
 
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());

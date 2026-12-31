@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -110,8 +110,10 @@ pub fn normalize_role(raw: &str) -> UiRole {
 pub enum UiActionKind {
     Press,
     Toggle,
+    Select,
     Focus,
     SetText,
+    SetValue,
 }
 
 impl UiActionKind {
@@ -119,16 +121,28 @@ impl UiActionKind {
         match self {
             UiActionKind::Press => "press",
             UiActionKind::Toggle => "toggle",
+            UiActionKind::Select => "select",
             UiActionKind::Focus => "focus",
             UiActionKind::SetText => "set_text",
+            UiActionKind::SetValue => "set_value",
         }
     }
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+const GONE_REF_CACHE_CAP: usize = 512;
+
 /// Plain serializable OS target handle stored in `A11ySession` between turns.
 ///
 /// Never stores live D-Bus connections, COM objects, or event subscriptions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum A11yTargetHandle {
     LinuxAtspi {
         bus_name: String,
@@ -137,13 +151,38 @@ pub enum A11yTargetHandle {
     Mock(String),
 }
 
-/// Ephemeral ref table linking short IDs (`"e1"`, `"e2"`, ...) from the latest
-/// `ui_snapshot` to plain OS target handles for `ui_act`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ElementSignature {
+    role: UiRole,
+    name: String,
+    depth: u8,
+    ordinal: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StoredRef {
+    handle: Option<A11yTargetHandle>,
+    signature: Option<ElementSignature>,
+}
+
+/// Persistent ref table + snapshot mirror linking short IDs (`"e1"`, `"e2"`, ...)
+/// from `observe` to plain OS target handles for semantic `act`/`plan` steps.
+///
+/// Reuses existing refs when an element keeps the same OS handle or structural
+/// signature across re-renders (with a bounded `gone` cache), without holding
+/// any persistent D-Bus subscriptions.
 #[derive(Debug, Default)]
 pub struct A11ySession {
     snapshot_id: u64,
     holder_id: Option<String>,
-    refs: HashMap<String, A11yTargetHandle>,
+    window_key: Option<(String, String, String)>,
+    last_query: Option<String>,
+    last_app_filter: Option<String>,
+    next_ref_num: u32,
+    refs: HashMap<String, StoredRef>,
+    by_handle: HashMap<A11yTargetHandle, String>,
+    gone: VecDeque<(ElementSignature, String)>,
+    last_elements: Vec<UiElement>,
 }
 
 impl A11ySession {
@@ -151,28 +190,218 @@ impl A11ySession {
         Self::default()
     }
 
-    /// Clears stored refs when a different worker/caller uses the session so
-    /// cross-worker refs always fail cleanly with `stale_ref`.
+    /// Clears stored refs and mirror when a different worker/caller uses the session
+    /// so cross-worker refs always fail cleanly with `stale_ref`.
     pub fn prepare_for_holder(&mut self, holder: &str) {
         if self.holder_id.as_deref() != Some(holder) {
-            self.refs.clear();
+            self.reset_mirror();
             self.holder_id = Some(holder.to_owned());
         }
+    }
+
+    fn reset_mirror(&mut self) {
+        self.window_key = None;
+        self.last_query = None;
+        self.last_app_filter = None;
+        self.next_ref_num = 0;
+        self.refs.clear();
+        self.by_handle.clear();
+        self.gone.clear();
+        self.last_elements.clear();
+    }
+
+    fn alloc_ref(&mut self) -> String {
+        self.next_ref_num = self.next_ref_num.wrapping_add(1).max(1);
+        format!("e{}", self.next_ref_num)
+    }
+
+    pub fn set_last_app_filter(&mut self, app: Option<String>) {
+        self.last_app_filter = app;
+    }
+
+    pub fn last_app_filter(&self) -> Option<&str> {
+        self.last_app_filter.as_deref()
     }
 
     /// Replaces the current ref table with handles from a fresh snapshot and
     /// returns the new monotonic `snapshot_id`.
     pub fn record_snapshot(&mut self, handles: Vec<(String, A11yTargetHandle)>) -> u64 {
         self.snapshot_id = self.snapshot_id.wrapping_add(1).max(1);
-        self.refs.clear();
+        self.reset_mirror();
         for (ref_id, handle) in handles {
-            self.refs.insert(ref_id, handle);
+            self.by_handle.insert(handle.clone(), ref_id.clone());
+            self.refs.insert(
+                ref_id,
+                StoredRef {
+                    handle: Some(handle),
+                    signature: None,
+                },
+            );
         }
         self.snapshot_id
     }
 
+    /// Records a snapshot with two-pass persistent handle + structural signature matching
+    /// (handles first so a new handle can never steal a live handle's ref),
+    /// returning `(snapshot_id, assigned_elements, diff_if_smaller)`.
+    pub fn record_observe(
+        &mut self,
+        window_key: Option<(String, String, String)>,
+        query: Option<&str>,
+        mut elements: Vec<UiElement>,
+        handles: Vec<A11yTargetHandle>,
+        force_full: bool,
+    ) -> (u64, Vec<UiElement>, Option<A11yDiff>) {
+        self.snapshot_id = self.snapshot_id.wrapping_add(1).max(1);
+        let norm_query = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let same_window = window_key.is_some()
+            && self.window_key == window_key
+            && self.last_query == norm_query;
+        let prev_elements = if same_window {
+            std::mem::take(&mut self.last_elements)
+        } else {
+            self.reset_mirror();
+            self.window_key = window_key;
+            self.last_query = norm_query;
+            Vec::new()
+        };
+
+        let prev_by_handle = if same_window {
+            std::mem::take(&mut self.by_handle)
+        } else {
+            HashMap::new()
+        };
+        let prev_refs = if same_window {
+            std::mem::take(&mut self.refs)
+        } else {
+            HashMap::new()
+        };
+
+        let mut prev_by_sig: HashMap<ElementSignature, String> = HashMap::new();
+        for (r, stored) in &prev_refs {
+            if let Some(sig) = &stored.signature {
+                prev_by_sig.entry(sig.clone()).or_insert_with(|| r.clone());
+            }
+        }
+
+        let mut seen_ordinals: HashMap<(UiRole, String, u8), u32> = HashMap::new();
+        let mut sigs: Vec<ElementSignature> = Vec::with_capacity(elements.len());
+        for el in &elements {
+            let ord_entry = seen_ordinals
+                .entry((el.role, el.name.clone(), el.depth))
+                .or_insert(0);
+            let ordinal = *ord_entry;
+            *ord_entry += 1;
+            sigs.push(ElementSignature {
+                role: el.role,
+                name: el.name.clone(),
+                depth: el.depth,
+                ordinal,
+            });
+        }
+
+        let mut used_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut assigned: Vec<Option<String>> = vec![None; elements.len()];
+
+        for (idx, handle) in handles.iter().enumerate() {
+            if let Some(r) = prev_by_handle.get(handle)
+                && used_refs.insert(r.clone())
+            {
+                assigned[idx] = Some(r.clone());
+            }
+        }
+
+        let mut new_refs: HashMap<String, StoredRef> = HashMap::new();
+        let mut new_by_handle: HashMap<A11yTargetHandle, String> = HashMap::new();
+        for (((el, handle), sig), slot) in elements
+            .iter_mut()
+            .zip(handles)
+            .zip(sigs)
+            .zip(assigned)
+        {
+            let ref_id = match slot {
+                Some(r) => r,
+                None => {
+                    let reused = prev_by_sig
+                        .get(&sig)
+                        .filter(|r| !used_refs.contains(*r))
+                        .cloned()
+                        .or_else(|| {
+                            let pos = self
+                                .gone
+                                .iter()
+                                .position(|(gs, gr)| *gs == sig && !used_refs.contains(gr))?;
+                            self.gone.remove(pos).map(|(_, gr)| gr)
+                        });
+                    let r = reused.unwrap_or_else(|| self.alloc_ref());
+                    used_refs.insert(r.clone());
+                    r
+                }
+            };
+            el.ref_id = ref_id.clone();
+            new_by_handle.insert(handle.clone(), ref_id.clone());
+            new_refs.insert(
+                ref_id,
+                StoredRef {
+                    handle: Some(handle),
+                    signature: Some(sig),
+                },
+            );
+        }
+
+        if same_window {
+            for (r, stored) in prev_refs {
+                if !used_refs.contains(&r)
+                    && let Some(sig) = stored.signature
+                {
+                    if self.gone.len() >= GONE_REF_CACHE_CAP {
+                        self.gone.pop_front();
+                    }
+                    self.gone.push_back((sig, r));
+                }
+            }
+        }
+
+        self.refs = new_refs;
+        self.by_handle = new_by_handle;
+
+        let diff = if same_window && !force_full && !prev_elements.is_empty() {
+            let computed = A11yDiff::between(&prev_elements, &elements);
+            if computed.replaces(&elements) {
+                None
+            } else {
+                Some(computed)
+            }
+        } else {
+            None
+        };
+
+        self.last_elements = elements.clone();
+        (self.snapshot_id, elements, diff)
+    }
+
     pub fn resolve_ref(&self, ref_id: &str) -> Option<&A11yTargetHandle> {
-        self.refs.get(ref_id)
+        self.refs.get(ref_id).and_then(|s| s.handle.as_ref())
+    }
+
+    pub fn resolve_ref_checked(
+        &self,
+        ref_id: &str,
+        expected_snapshot_id: Option<u64>,
+    ) -> Option<&A11yTargetHandle> {
+        if let Some(expected) = expected_snapshot_id
+            && expected != self.snapshot_id
+        {
+            return None;
+        }
+        self.resolve_ref(ref_id)
+    }
+
+    pub fn last_elements(&self) -> &[UiElement] {
+        &self.last_elements
     }
 
     pub fn current_snapshot_id(&self) -> u64 {
@@ -180,7 +409,7 @@ impl A11ySession {
     }
 
     pub fn clear(&mut self) {
-        self.refs.clear();
+        self.reset_mirror();
     }
 }
 
@@ -206,12 +435,77 @@ pub struct UiElement {
     pub ref_id: String,
     pub role: UiRole,
     pub name: String,
+    #[serde(skip_serializing_if = "is_zero_u8", default)]
+    pub depth: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds: Option<RectPx>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub actions: Vec<UiActionKind>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub expanded: Option<bool>,
+    #[serde(skip_serializing_if = "is_true", default = "default_true")]
+    pub enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub focused: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A11yDiff {
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub added: Vec<UiElement>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub changed: Vec<UiElement>,
+}
+
+impl A11yDiff {
+    pub fn between(prev: &[UiElement], next: &[UiElement]) -> Self {
+        let before: HashMap<&str, &UiElement> =
+            prev.iter().map(|e| (e.ref_id.as_str(), e)).collect();
+        let after: HashMap<&str, &UiElement> =
+            next.iter().map(|e| (e.ref_id.as_str(), e)).collect();
+
+        let removed = prev
+            .iter()
+            .filter(|e| !after.contains_key(e.ref_id.as_str()))
+            .map(|e| e.ref_id.clone())
+            .collect();
+        let mut added = Vec::new();
+        let mut changed = Vec::new();
+        for el in next {
+            match before.get(el.ref_id.as_str()) {
+                None => added.push(el.clone()),
+                Some(old) if *old != el => changed.push(el.clone()),
+                Some(_) => {}
+            }
+        }
+        Self {
+            added,
+            removed,
+            changed,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+
+    /// True when most of the window changed so returning the full outline is smaller.
+    pub fn replaces(&self, next: &[UiElement]) -> bool {
+        let touched = self.added.len() + self.removed.len() + self.changed.len();
+        touched > 8 && touched * 2 > next.len()
+    }
 }
 
 /// Raw OS-reported candidate window before selection.
@@ -232,8 +526,14 @@ pub struct RawWindowCandidate {
 pub struct RawUiElement {
     pub role: UiRole,
     pub name: String,
+    pub depth: u8,
     pub screen_bounds: RectPx,
     pub actions: Vec<UiActionKind>,
+    pub value: Option<String>,
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub enabled: bool,
     pub focused: bool,
     pub handle: A11yTargetHandle,
 }
@@ -242,6 +542,7 @@ pub struct RawUiElement {
 pub struct UiSnapshotResult {
     pub snapshot_id: u64,
     pub status: UiSnapshotStatus,
+    pub mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<UiWindow>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -249,7 +550,10 @@ pub struct UiSnapshotResult {
     pub coord_space: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coord_size: Option<(u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub elements: Vec<UiElement>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub diff: Option<A11yDiff>,
     pub truncated: bool,
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,15 +561,63 @@ pub struct UiSnapshotResult {
 }
 
 impl UiSnapshotResult {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_observe(
+        snapshot_id: u64,
+        window: Option<UiWindow>,
+        windows: Vec<UiWindowSummary>,
+        coord_space: &'static str,
+        coord_size: Option<(u32, u32)>,
+        elements: Vec<UiElement>,
+        diff: Option<A11yDiff>,
+        truncated: bool,
+        elapsed_ms: u64,
+        hint: Option<String>,
+    ) -> Self {
+        if let Some(d) = diff {
+            Self {
+                snapshot_id,
+                status: UiSnapshotStatus::Ok,
+                mode: "diff",
+                window,
+                windows,
+                coord_space,
+                coord_size,
+                elements: Vec::new(),
+                diff: Some(d),
+                truncated,
+                elapsed_ms,
+                hint,
+            }
+        } else {
+            Self {
+                snapshot_id,
+                status: UiSnapshotStatus::Ok,
+                mode: "full",
+                window,
+                windows,
+                coord_space,
+                coord_size,
+                elements,
+                diff: None,
+                truncated,
+                elapsed_ms,
+                hint,
+            }
+        }
+    }
+
     pub fn unavailable(hint: impl Into<String>, elapsed_ms: u64) -> Self {
         Self {
             snapshot_id: 0,
             status: UiSnapshotStatus::Unavailable,
+            mode: "full",
             window: None,
             windows: Vec::new(),
             coord_space: "none",
             coord_size: None,
             elements: Vec::new(),
+            diff: None,
             truncated: false,
             elapsed_ms,
             hint: Some(hint.into()),
@@ -286,11 +638,13 @@ impl UiSnapshotResult {
         Self {
             snapshot_id,
             status: UiSnapshotStatus::EmptyTree,
+            mode: "full",
             window,
             windows,
             coord_space,
             coord_size,
             elements: Vec::new(),
+            diff: None,
             truncated,
             elapsed_ms,
             hint: Some(hint.into()),
@@ -303,6 +657,7 @@ pub struct UiSnapshotOptions {
     pub app: Option<String>,
     pub query: Option<String>,
     pub max_elements: usize,
+    pub full: bool,
     pub screen_size: Option<(u32, u32)>,
     pub encoded_size: Option<(u32, u32)>,
     pub max_width_px: u32,
@@ -331,6 +686,7 @@ pub struct UiActRequest {
     pub ref_id: String,
     pub action: UiActionKind,
     pub text: Option<String>,
+    pub snapshot_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,7 +731,7 @@ impl UiActResult {
             action,
             elapsed_ms,
             message: Some("Element ref is stale or unknown.".into()),
-            hint: Some("Call ui_snapshot to obtain fresh element refs.".into()),
+            hint: Some("Call observe to obtain fresh element refs.".into()),
         }
     }
 
@@ -391,7 +747,7 @@ impl UiActResult {
             action,
             elapsed_ms,
             message: Some(message.into()),
-            hint: Some("Check the element's actions list or fall back to screenshot/click.".into()),
+            hint: Some("Check the element's actions list or fall back to see/act.".into()),
         }
     }
 
@@ -407,7 +763,7 @@ impl UiActResult {
             action,
             elapsed_ms,
             message: Some(message.into()),
-            hint: Some("Call ui_snapshot to refresh UI state or fall back to screenshot.".into()),
+            hint: Some("Call observe to refresh UI state or fall back to see.".into()),
         }
     }
 
@@ -423,7 +779,7 @@ impl UiActResult {
             action,
             elapsed_ms,
             message: Some(message.into()),
-            hint: Some("Accessibility backend unavailable; fall back to screenshot/click.".into()),
+            hint: Some("Accessibility backend unavailable; fall back to see/act.".into()),
         }
     }
 }
@@ -708,8 +1064,14 @@ pub fn filter_and_project_elements(
             ref_id,
             role: el.role,
             name: trimmed_name.to_owned(),
+            depth: el.depth,
             bounds,
             actions: el.actions,
+            value: el.value,
+            checked: el.checked,
+            selected: el.selected,
+            expanded: el.expanded,
+            enabled: el.enabled,
             focused: el.focused,
         });
     }
@@ -749,7 +1111,7 @@ impl A11yBackend for UnsupportedA11yBackend {
         Box::pin(async move {
             session.clear();
             UiSnapshotResult::unavailable(
-                "Accessibility tree snapshots are not implemented on this OS; call screenshot instead.",
+                "Accessibility tree snapshots are not implemented on this OS; call see instead.",
                 0,
             )
         })
@@ -817,8 +1179,9 @@ impl A11yBackend for MockA11yBackend {
         Box::pin(async move {
             let started = Instant::now();
             if cancel.is_cancelled() {
+                session.clear();
                 return UiSnapshotResult::unavailable(
-                    "ui_snapshot cancelled.",
+                    "observe cancelled.",
                     started.elapsed().as_millis() as u64,
                 );
             }
@@ -832,7 +1195,17 @@ impl A11yBackend for MockA11yBackend {
                 self.screen_size,
                 self.bounds_reliable,
             );
-            let snapshot_id = session.record_snapshot(filtered.handles);
+            let window_key = selected.map(|w| (w.app.clone(), w.title.clone(), "mock".to_owned()));
+            let raw_handles: Vec<A11yTargetHandle> =
+                filtered.handles.into_iter().map(|(_, h)| h).collect();
+            let (snapshot_id, assigned_elements, diff) = session.record_observe(
+                window_key,
+                options.query.as_deref(),
+                filtered.elements,
+                raw_handles,
+                options.full,
+            );
+            session.set_last_app_filter(options.app.clone());
             let window = selected.map(|w| UiWindow {
                 app: w.app.clone(),
                 title: w.title.clone(),
@@ -844,7 +1217,7 @@ impl A11yBackend for MockA11yBackend {
                 ),
             });
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            if selected.is_none() || filtered.elements.is_empty() {
+            if selected.is_none() || assigned_elements.is_empty() {
                 return UiSnapshotResult::empty_tree(
                     snapshot_id,
                     window,
@@ -853,21 +1226,21 @@ impl A11yBackend for MockA11yBackend {
                     filtered.coord_size,
                     filtered.truncated,
                     elapsed_ms,
-                    "App exposed no matching UI elements; call screenshot instead.",
+                    "App exposed no matching UI elements; call see instead.",
                 );
             }
-            UiSnapshotResult {
+            UiSnapshotResult::from_observe(
                 snapshot_id,
-                status: UiSnapshotStatus::Ok,
                 window,
-                windows: summaries,
-                coord_space: filtered.coord_space,
-                coord_size: filtered.coord_size,
-                elements: filtered.elements,
-                truncated: filtered.truncated,
+                summaries,
+                filtered.coord_space,
+                filtered.coord_size,
+                assigned_elements,
+                diff,
+                filtered.truncated,
                 elapsed_ms,
-                hint: None,
-            }
+                None,
+            )
         })
     }
 
@@ -883,11 +1256,11 @@ impl A11yBackend for MockA11yBackend {
                 return UiActResult::unavailable(
                     &req.ref_id,
                     req.action,
-                    "ui_act cancelled.",
+                    "action cancelled.",
                     started.elapsed().as_millis() as u64,
                 );
             }
-            let Some(handle) = session.resolve_ref(&req.ref_id) else {
+            let Some(handle) = session.resolve_ref_checked(&req.ref_id, req.snapshot_id) else {
                 return UiActResult::stale_ref(
                     &req.ref_id,
                     req.action,
@@ -1008,8 +1381,14 @@ mod tests {
         let raw = vec![RawUiElement {
             role: UiRole::Button,
             name: "Apply".into(),
+            depth: 0,
             screen_bounds: rect(400, 300, 80, 30),
             actions: vec![UiActionKind::Press, UiActionKind::Focus],
+            value: None,
+            checked: None,
+            selected: None,
+            expanded: None,
+            enabled: true,
             focused: false,
             handle: A11yTargetHandle::Mock("apply".into()),
         }];
@@ -1031,16 +1410,28 @@ mod tests {
             RawUiElement {
                 role: UiRole::MenuItem,
                 name: "Copy".into(),
+                depth: 1,
                 screen_bounds: rect(960, 540, 150, 60),
                 actions: vec![UiActionKind::Press],
+                value: None,
+                checked: None,
+                selected: None,
+                expanded: None,
+                enabled: true,
                 focused: true,
                 handle: A11yTargetHandle::Mock("copy".into()),
             },
             RawUiElement {
                 role: UiRole::Button,
                 name: "Übersicht".into(),
+                depth: 1,
                 screen_bounds: rect(150, 60, 300, 30),
                 actions: vec![UiActionKind::Press],
+                value: None,
+                checked: None,
+                selected: None,
+                expanded: None,
+                enabled: true,
                 focused: false,
                 handle: A11yTargetHandle::Mock("overview".into()),
             },
@@ -1049,6 +1440,7 @@ mod tests {
             app: None,
             query: Some("menu_item".into()),
             max_elements: 120,
+            full: false,
             screen_size: Some((1920, 1080)),
             encoded_size: Some((1280, 720)),
             max_width_px: 1280,
@@ -1084,8 +1476,14 @@ mod tests {
             vec![RawUiElement {
                 role: UiRole::Button,
                 name: "Apply".into(),
+                depth: 0,
                 screen_bounds: rect(100, 100, 80, 30),
                 actions: vec![UiActionKind::Press],
+                value: None,
+                checked: None,
+                selected: None,
+                expanded: None,
+                enabled: true,
                 focused: false,
                 handle: A11yTargetHandle::Mock("btn-apply".into()),
             }],
@@ -1101,13 +1499,13 @@ mod tests {
         assert_eq!(snap.snapshot_id, 1);
         assert_eq!(snap.elements[0].ref_id, "e1");
 
-        // Acting on valid ref works.
         let ok = mock
             .act(
                 &UiActRequest {
                     ref_id: "e1".into(),
                     action: UiActionKind::Press,
                     text: None,
+                    snapshot_id: Some(1),
                 },
                 &session,
                 &cancel,
@@ -1116,7 +1514,20 @@ mod tests {
         assert_eq!(ok.status, UiActStatus::Ok);
         assert_eq!(mock.recorded_actions().len(), 1);
 
-        // Switching holder invalidates worker-a's ref -> stale_ref.
+        let bad_snap = mock
+            .act(
+                &UiActRequest {
+                    ref_id: "e1".into(),
+                    action: UiActionKind::Press,
+                    text: None,
+                    snapshot_id: Some(99),
+                },
+                &session,
+                &cancel,
+            )
+            .await;
+        assert_eq!(bad_snap.status, UiActStatus::StaleRef);
+
         session.prepare_for_holder("worker-b");
         let stale = mock
             .act(
@@ -1124,6 +1535,7 @@ mod tests {
                     ref_id: "e1".into(),
                     action: UiActionKind::Press,
                     text: None,
+                    snapshot_id: None,
                 },
                 &session,
                 &cancel,
@@ -1131,5 +1543,65 @@ mod tests {
             .await;
         assert_eq!(stale.status, UiActStatus::StaleRef);
         assert_eq!(mock.recorded_actions().len(), 1);
+
+        let snap_b1 = mock
+            .snapshot(&UiSnapshotOptions::default(), &mut session, &cancel)
+            .await;
+        assert_eq!(snap_b1.mode, "full");
+        let snap_b2 = mock
+            .snapshot(&UiSnapshotOptions::default(), &mut session, &cancel)
+            .await;
+        assert_eq!(snap_b2.mode, "diff");
+        assert!(snap_b2.elements.is_empty());
+        assert!(snap_b2.diff.as_ref().is_some_and(A11yDiff::is_empty));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let unavail = mock
+            .snapshot(&UiSnapshotOptions::default(), &mut session, &cancelled)
+            .await;
+        assert_eq!(unavail.status, UiSnapshotStatus::Unavailable);
+        assert!(session.resolve_ref("e1").is_none());
+    }
+
+    #[test]
+    fn record_observe_two_pass_prevents_new_handle_from_stealing_live_ref() {
+        let mk = |name: &str| UiElement {
+            ref_id: String::new(),
+            role: UiRole::Button,
+            name: name.into(),
+            depth: 0,
+            bounds: None,
+            actions: vec![UiActionKind::Press],
+            value: None,
+            checked: None,
+            selected: None,
+            expanded: None,
+            enabled: true,
+            focused: false,
+        };
+        let mut session = A11ySession::new();
+        let wkey = Some(("app".into(), "Win".into(), "/win/1".into()));
+        let (_, els1, _) = session.record_observe(
+            wkey.clone(),
+            None,
+            vec![mk("Save")],
+            vec![A11yTargetHandle::Mock("h-live".into())],
+            false,
+        );
+        assert_eq!(els1[0].ref_id, "e1");
+
+        let (_, els2, _) = session.record_observe(
+            wkey,
+            None,
+            vec![mk("Save"), mk("Save")],
+            vec![
+                A11yTargetHandle::Mock("h-new".into()),
+                A11yTargetHandle::Mock("h-live".into()),
+            ],
+            false,
+        );
+        assert_eq!(els2[0].ref_id, "e2");
+        assert_eq!(els2[1].ref_id, "e1");
     }
 }

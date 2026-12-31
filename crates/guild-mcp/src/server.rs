@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use guild_hands::BoxFuture;
-use guild_hands::WaylandPortalBackend;
 use guild_hands::a11y::{A11yBackend, A11ySession, UiSnapshotOptions, default_a11y_backend};
 use guild_hands::hands::{GuiActionOutcome, GuiBackend, HandsConfig, HandsSessionState};
 use guild_hands::{
-    call_tool, is_a11y_tool, parse_ui_act_args, parse_ui_snapshot_args, tool_definitions,
+    execute_parsed_act_json, execute_parsed_plan_json, execute_see, execute_timeline_json,
+    is_a11y_tool, parse_act_args, parse_observe_args, parse_plan_args, tool_definitions,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -26,13 +26,15 @@ pub trait BackendProvider: Send {
     }
 }
 
-pub struct WaylandPortalProvider {
+#[cfg(target_os = "linux")]
+pub struct DefaultPlatformProvider {
     app_id: String,
     token_path: PathBuf,
-    backend: Option<WaylandPortalBackend>,
+    backend: Option<guild_hands::WaylandPortalBackend>,
 }
 
-impl WaylandPortalProvider {
+#[cfg(target_os = "linux")]
+impl DefaultPlatformProvider {
     pub fn new(app_id: String, token_path: PathBuf) -> Self {
         Self {
             app_id,
@@ -42,8 +44,9 @@ impl WaylandPortalProvider {
     }
 }
 
-impl BackendProvider for WaylandPortalProvider {
-    type Backend = WaylandPortalBackend;
+#[cfg(target_os = "linux")]
+impl BackendProvider for DefaultPlatformProvider {
+    type Backend = guild_hands::WaylandPortalBackend;
 
     fn ensure_connected(&mut self) -> BoxFuture<'_, Result<&Self::Backend, String>> {
         Box::pin(async move {
@@ -55,9 +58,12 @@ impl BackendProvider for WaylandPortalProvider {
                 if let Some(old) = self.backend.take() {
                     old.close().await;
                 }
-                let connected = WaylandPortalBackend::connect(&self.app_id, &self.token_path)
-                    .await
-                    .map_err(|err| err.to_string())?;
+                let connected = guild_hands::WaylandPortalBackend::connect(
+                    &self.app_id,
+                    &self.token_path,
+                )
+                .await
+                .map_err(|err| err.to_string())?;
                 self.backend = Some(connected);
             }
             Ok(self.backend.as_ref().expect("connected just above"))
@@ -67,7 +73,7 @@ impl BackendProvider for WaylandPortalProvider {
     fn is_healthy(&self) -> bool {
         self.backend
             .as_ref()
-            .is_some_and(WaylandPortalBackend::is_healthy)
+            .is_some_and(guild_hands::WaylandPortalBackend::is_healthy)
     }
 
     fn reset(&mut self) {
@@ -79,6 +85,56 @@ impl BackendProvider for WaylandPortalProvider {
             if let Some(backend) = self.backend.take() {
                 backend.close().await;
             }
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct UnsupportedGuiBackend;
+
+#[cfg(not(target_os = "linux"))]
+impl GuiBackend for UnsupportedGuiBackend {
+    fn screen_size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    fn capture_frame<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<guild_hands::RawFrame, guild_hands::GuiBackendError>> {
+        Box::pin(async {
+            Err(guild_hands::GuiBackendError::Capture(
+                "platform backend unsupported".into(),
+            ))
+        })
+    }
+    fn execute<'a>(
+        &'a self,
+        _op: guild_hands::BackendOp<'a>,
+    ) -> BoxFuture<'a, Result<(), guild_hands::GuiBackendError>> {
+        Box::pin(async {
+            Err(guild_hands::GuiBackendError::Input(
+                "platform backend unsupported".into(),
+            ))
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct DefaultPlatformProvider;
+
+#[cfg(not(target_os = "linux"))]
+impl DefaultPlatformProvider {
+    pub fn new(_app_id: String, _token_path: PathBuf) -> Self {
+        Self
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl BackendProvider for DefaultPlatformProvider {
+    type Backend = UnsupportedGuiBackend;
+
+    fn ensure_connected(&mut self) -> BoxFuture<'_, Result<&Self::Backend, String>> {
+        Box::pin(async {
+            Err("Desktop capture/input backend is not implemented on this OS yet.".into())
         })
     }
 }
@@ -201,72 +257,170 @@ impl<P: BackendProvider> McpServer<P> {
         };
 
         if is_a11y_tool(name) {
-            if name == "ui_snapshot" {
-                let (app, query, max_elements) = match parse_ui_snapshot_args(&args) {
-                    Ok(parsed) => parsed,
-                    Err(msg) => {
-                        return Ok(json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
-                        }));
-                    }
-                };
-                let screen_size = self.state.last_frame.as_ref().map(|f| (f.width, f.height));
-                let encoded_size = screen_size
-                    .map(|s| guild_hands::encoded_size_for_screen(s, self.config.max_width_px));
-                let opts = UiSnapshotOptions {
-                    app,
-                    query,
-                    max_elements,
-                    screen_size,
-                    encoded_size,
-                    max_width_px: self.config.max_width_px,
-                };
-                let res = self
-                    .a11y
-                    .snapshot(&opts, &mut self.a11y_session, &self.cancel)
-                    .await;
-                return Ok(json!({
-                    "isError": false,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string(&res).unwrap_or_default(),
-                    }],
-                }));
-            }
-            if name == "ui_act" {
-                let req = match parse_ui_act_args(&args) {
-                    Ok(parsed) => parsed,
-                    Err(msg) => {
-                        return Ok(json!({
-                            "isError": true,
-                            "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "status": "invalid_argument", "message": msg })).unwrap_or_default() }]
-                        }));
-                    }
-                };
-                let res = self.a11y.act(&req, &self.a11y_session, &self.cancel).await;
-                return Ok(json!({
-                    "isError": false,
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string(&res).unwrap_or_default(),
-                    }],
-                }));
-            }
+            let parsed = match parse_observe_args(&args) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Ok(format_json_result(json!({
+                        "status": "invalid_argument",
+                        "error": msg,
+                        "retryable": false
+                    })));
+                }
+            };
+            let screen_size = self.state.last_frame.as_ref().map(|f| (f.width, f.height));
+            let encoded_size = screen_size
+                .map(|s| guild_hands::encoded_size_for_screen(s, self.config.max_width_px));
+            let opts = UiSnapshotOptions {
+                app: parsed.app,
+                query: parsed.query,
+                max_elements: parsed.max_elements,
+                full: parsed.full,
+                screen_size,
+                encoded_size,
+                max_width_px: self.config.max_width_px,
+            };
+            let res = self
+                .a11y
+                .snapshot(&opts, &mut self.a11y_session, &self.cancel)
+                .await;
+            return Ok(json!({
+                "isError": false,
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&res).unwrap_or_default(),
+                }],
+            }));
         }
 
-        let outcome = match self.provider.ensure_connected().await {
-            Ok(backend) => {
-                call_tool(&self.cancel, backend, &mut self.state, name, &args, &self.config).await
+        match name {
+            "see" => {
+                let outcome = match self.provider.ensure_connected().await {
+                    Ok(backend) => {
+                        execute_see(&self.cancel, backend, &mut self.state, &args, &self.config)
+                            .await
+                    }
+                    Err(err) => GuiActionOutcome::failed(err, true),
+                };
+                if !self.provider.is_healthy() {
+                    self.provider.reset();
+                }
+                Ok(format_outcome(outcome))
             }
-            Err(err) => GuiActionOutcome::failed(err, true),
-        };
-
-        if !self.provider.is_healthy() {
-            self.provider.reset();
+            "act" => {
+                let parsed = match parse_act_args(&args, true) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Ok(format_json_result(json!({
+                            "status": "invalid_argument",
+                            "error": msg,
+                            "retryable": false
+                        })));
+                    }
+                };
+                let needs_pixel = parsed.needs_pixel_backend();
+                let val = if needs_pixel {
+                    match self.provider.ensure_connected().await {
+                        Ok(backend) => {
+                            execute_parsed_act_json(
+                                &self.cancel,
+                                Some(backend),
+                                Some(self.a11y.as_ref()),
+                                Some(&mut self.a11y_session),
+                                &mut self.state,
+                                parsed,
+                                &self.config,
+                            )
+                            .await
+                        }
+                        Err(err) => json!({ "status": "failed", "error": err, "retryable": true }),
+                    }
+                } else {
+                    execute_parsed_act_json(
+                        &self.cancel,
+                        None,
+                        Some(self.a11y.as_ref()),
+                        Some(&mut self.a11y_session),
+                        &mut self.state,
+                        parsed,
+                        &self.config,
+                    )
+                    .await
+                };
+                if needs_pixel && !self.provider.is_healthy() {
+                    self.provider.reset();
+                }
+                Ok(format_json_result(val))
+            }
+            "plan" => {
+                let parsed = match parse_plan_args(&args, true) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return Ok(format_json_result(json!({
+                            "status": "invalid_argument",
+                            "error": msg,
+                            "retryable": false
+                        })));
+                    }
+                };
+                let needs_pixel = parsed.needs_pixel_backend();
+                let val = if needs_pixel {
+                    match self.provider.ensure_connected().await {
+                        Ok(backend) => {
+                            execute_parsed_plan_json(
+                                &self.cancel,
+                                Some(backend),
+                                Some(self.a11y.as_ref()),
+                                Some(&mut self.a11y_session),
+                                &mut self.state,
+                                parsed,
+                                &self.config,
+                            )
+                            .await
+                        }
+                        Err(err) => json!({ "status": "failed", "error": err, "retryable": true }),
+                    }
+                } else {
+                    execute_parsed_plan_json(
+                        &self.cancel,
+                        None,
+                        Some(self.a11y.as_ref()),
+                        Some(&mut self.a11y_session),
+                        &mut self.state,
+                        parsed,
+                        &self.config,
+                    )
+                    .await
+                };
+                if needs_pixel && !self.provider.is_healthy() {
+                    self.provider.reset();
+                }
+                Ok(format_json_result(val))
+            }
+            "timeline" => {
+                let val = match self.provider.ensure_connected().await {
+                    Ok(backend) => {
+                        execute_timeline_json(
+                            &self.cancel,
+                            backend,
+                            &mut self.state,
+                            &args,
+                            &self.config,
+                        )
+                        .await
+                    }
+                    Err(err) => json!({ "status": "failed", "error": err, "retryable": true }),
+                };
+                if !self.provider.is_healthy() {
+                    self.provider.reset();
+                }
+                Ok(format_json_result(val))
+            }
+            other => Ok(format_json_result(json!({
+                "status": "failed",
+                "error": format!("unknown tool '{other}'"),
+                "retryable": false
+            }))),
         }
-
-        Ok(format_outcome(outcome))
     }
 }
 
@@ -278,45 +432,51 @@ fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
     })
 }
 
+fn format_json_result(mut val: Value) -> Value {
+    let is_error = val.get("status").and_then(Value::as_str) != Some("ok");
+    let mut image_block = None;
+    if let Some(obj) = val.as_object_mut()
+        && let Some(b64) = obj
+            .remove("image_base64")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+    {
+        let mime = obj
+            .remove("mime_type")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "image/jpeg".to_owned());
+        image_block = Some(json!({
+            "type": "image",
+            "data": b64,
+            "mimeType": mime,
+        }));
+    }
+    let mut content = vec![json!({
+        "type": "text",
+        "text": serde_json::to_string(&val).unwrap_or_default(),
+    })];
+    if let Some(img) = image_block {
+        content.push(img);
+    }
+    json!({
+        "isError": is_error,
+        "content": content,
+    })
+}
+
 fn format_outcome(outcome: GuiActionOutcome) -> Value {
     match outcome {
         GuiActionOutcome::Ok(res) => {
-            let mut meta = json!({
-                "status": "ok",
-                "frame_id": res.frame_id,
-                "width": res.width,
-                "height": res.height,
-                "screen_width": res.screen_width,
-                "screen_height": res.screen_height,
-                "changed": res.changed,
-                "changed_pct": res.changed_pct,
-                "elapsed_ms": res.elapsed_ms,
-            });
-            if let Some(crop) = res.crop_region {
-                meta["crop_region"] = serde_json::to_value(crop).unwrap_or(Value::Null);
+            let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("status".to_owned(), json!("ok"));
             }
-            let mut content = vec![json!({
-                "type": "text",
-                "text": serde_json::to_string(&meta).unwrap_or_default(),
-            })];
-            if !res.image_base64.is_empty() {
-                content.push(json!({
-                    "type": "image",
-                    "data": res.image_base64,
-                    "mimeType": res.mime_type,
-                }));
-            }
-            json!({
-                "isError": false,
-                "content": content,
-            })
+            format_json_result(val)
         }
         other => {
-            let text = serde_json::to_string(&other).unwrap_or_else(|_| format!("{other:?}"));
-            json!({
-                "isError": true,
-                "content": [{ "type": "text", "text": text }]
-            })
+            let val = serde_json::to_value(&other)
+                .unwrap_or_else(|_| json!({ "status": "failed", "error": format!("{other:?}") }));
+            format_json_result(val)
         }
     }
 }
@@ -352,7 +512,8 @@ mod tests {
     async fn stdio_initialize_list_matches_guild_hands_tool_definitions() {
         let f1 = RawFrame::solid_rgba(64, 36, [20, 40, 60, 255]);
         let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
-        let mut server = McpServer::new(MockProvider { backend }, fast_cfg(), CancellationToken::new());
+        let mut server =
+            McpServer::new(MockProvider { backend }, fast_cfg(), CancellationToken::new());
 
         let input = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
@@ -375,15 +536,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stdio_calls_screenshot_and_click() {
+    async fn stdio_calls_see_and_act() {
         let f1 = RawFrame::solid_rgba(64, 36, [20, 40, 60, 255]);
         let f2 = RawFrame::solid_rgba(64, 36, [200, 100, 50, 255]);
         let backend = MockGuiHandsBackend::new((64, 36), vec![f1, f2]);
-        let mut server = McpServer::new(MockProvider { backend }, fast_cfg(), CancellationToken::new());
+        let mut server =
+            McpServer::new(MockProvider { backend }, fast_cfg(), CancellationToken::new());
 
         let shot = server
             .handle_raw_line(
-                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot","arguments":{}}})
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"see","arguments":{}}})
                     .to_string(),
             )
             .await
@@ -391,26 +553,27 @@ mod tests {
         assert_eq!(shot["result"]["isError"], false);
         assert_eq!(shot["result"]["content"][1]["type"], "image");
 
-        let click = server
+        let act = server
             .handle_raw_line(
-                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"click","arguments":{"x":10,"y":20}}})
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act","arguments":{"steps":[{"op":"click","x":10,"y":20}]}}})
                     .to_string(),
             )
             .await
             .unwrap();
-        assert_eq!(click["result"]["isError"], false);
+        assert_eq!(act["result"]["isError"], false);
         let meta: Value =
-            serde_json::from_str(click["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            serde_json::from_str(act["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(meta["changed"], true);
+        assert_eq!(meta["steps_completed"], 1);
     }
 
     #[tokio::test]
-    async fn stdio_ui_snapshot_and_ui_act_skip_portal_connection() {
+    async fn stdio_observe_and_semantic_act_skip_portal_connection() {
         struct PanicProvider;
         impl BackendProvider for PanicProvider {
             type Backend = MockGuiHandsBackend;
             fn ensure_connected(&mut self) -> BoxFuture<'_, Result<&Self::Backend, String>> {
-                panic!("a11y tools must never connect the portal backend");
+                panic!("semantic tools must never connect the portal backend");
             }
         }
 
@@ -438,6 +601,7 @@ mod tests {
             vec![guild_hands::RawUiElement {
                 role: guild_hands::UiRole::Input,
                 name: "Search".into(),
+                depth: 0,
                 screen_bounds: guild_hands::RectPx {
                     x: 39,
                     y: 4,
@@ -448,6 +612,11 @@ mod tests {
                     guild_hands::UiActionKind::SetText,
                     guild_hands::UiActionKind::Focus,
                 ],
+                value: None,
+                checked: None,
+                selected: None,
+                expanded: None,
+                enabled: true,
                 focused: true,
                 handle: guild_hands::A11yTargetHandle::Mock("krunner-search".into()),
             }],
@@ -458,7 +627,7 @@ mod tests {
 
         let resp = server
             .handle_raw_line(
-                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ui_snapshot","arguments":{}}})
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe","arguments":{}}})
                     .to_string(),
             )
             .await
@@ -474,7 +643,7 @@ mod tests {
 
         let act = server
             .handle_raw_line(
-                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_act","arguments":{"ref":"e1","action":"set_text","text":"firefox"}}})
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"act","arguments":{"steps":[{"op":"set","ref":"e1","text":"firefox"}]}}})
                     .to_string(),
             )
             .await
@@ -483,16 +652,18 @@ mod tests {
         let act_json: Value =
             serde_json::from_str(act["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(act_json["status"], "ok");
+        assert_eq!(act_json["steps_completed"], 1);
 
         let stale = server
             .handle_raw_line(
-                &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_act","arguments":{"ref":"e999","action":"press"}}})
+                &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"act","arguments":{"steps":[{"op":"press","ref":"e999"}]}}})
                     .to_string(),
             )
             .await
             .unwrap();
         let stale_json: Value =
             serde_json::from_str(stale["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(stale_json["status"], "stale_ref");
+        assert_eq!(stale_json["status"], "failed");
+        assert_eq!(stale_json["a11y_status"], "stale_ref");
     }
 }

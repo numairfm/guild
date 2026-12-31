@@ -8,7 +8,11 @@ use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
 use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::editable_text::EditableTextProxy;
+use atspi::proxy::text::TextProxy;
+use atspi::proxy::value::ValueProxy;
 use atspi::zbus;
+
+const MAX_READ_TEXT_CHARS: i32 = 4_096;
 use futures_util::future::join_all;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +20,7 @@ use super::{
     A11yBackend, A11ySession, A11yTargetHandle, DEFAULT_A11Y_TIMEOUT_MS, MAX_A11Y_WALK_DEPTH,
     MAX_A11Y_WALK_NODES, MAX_CHILDREN_PER_NODE, MAX_WINDOWS_PER_APP, PER_APP_A11Y_TIMEOUT_MS,
     RawUiElement, RawWindowCandidate, UiActRequest, UiActResult, UiActionKind, UiSnapshotOptions,
-    UiSnapshotResult, UiSnapshotStatus, UiWindow, bounds_globally_reliable,
+    UiSnapshotResult, UiWindow, bounds_globally_reliable,
     filter_and_project_elements, normalize_role, project_window_bounds, select_best_window,
     summarize_visible_windows,
 };
@@ -108,6 +112,42 @@ async fn editable_text_proxy<'a>(
         .ok()
 }
 
+async fn value_proxy<'a>(
+    conn: &'a zbus::Connection,
+    bus_name: &'a str,
+    path: &'a str,
+) -> Option<ValueProxy<'a>> {
+    let dest = zbus::names::BusName::try_from(bus_name.to_owned()).ok()?;
+    let obj_path = zbus::zvariant::OwnedObjectPath::try_from(path.to_owned()).ok()?;
+    ValueProxy::builder(conn)
+        .destination(dest)
+        .ok()?
+        .path(obj_path)
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .ok()
+}
+
+async fn text_proxy<'a>(
+    conn: &'a zbus::Connection,
+    bus_name: &'a str,
+    path: &'a str,
+) -> Option<TextProxy<'a>> {
+    let dest = zbus::names::BusName::try_from(bus_name.to_owned()).ok()?;
+    let obj_path = zbus::zvariant::OwnedObjectPath::try_from(path.to_owned()).ok()?;
+    TextProxy::builder(conn)
+        .destination(dest)
+        .ok()?
+        .path(obj_path)
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .ok()
+}
+
 async fn read_extents(
     conn: &zbus::Connection,
     bus_name: &str,
@@ -138,7 +178,6 @@ async fn read_extents(
     }
 }
 
-/// Maps AT-SPI action names on a node to the best action index for `kind`.
 pub(crate) fn pick_atspi_action_index(action_names: &[String], kind: UiActionKind) -> Option<i32> {
     if action_names.is_empty() {
         return None;
@@ -156,16 +195,18 @@ pub(crate) fn pick_atspi_action_index(action_names: &[String], kind: UiActionKin
         None
     };
     match kind {
-        UiActionKind::Press => find_any(&["press", "click", "activate", "jump", "open"]).or(Some(0)),
+        UiActionKind::Press => find_any(&["press", "click", "activate", "jump", "open"]),
         UiActionKind::Toggle => find_any(&["toggle", "press", "click", "activate"]),
-        UiActionKind::Focus | UiActionKind::SetText => None,
+        UiActionKind::Select => find_any(&["select", "choose", "activate", "click", "press"]),
+        UiActionKind::Focus | UiActionKind::SetText | UiActionKind::SetValue => None,
     }
 }
 
 fn summarize_node_actions(
     action_names: &[String],
-    has_component: bool,
+    focusable: bool,
     has_editable_text: bool,
+    has_value: bool,
 ) -> Vec<UiActionKind> {
     let mut actions = Vec::new();
     if pick_atspi_action_index(action_names, UiActionKind::Press).is_some() {
@@ -177,10 +218,16 @@ fn summarize_node_actions(
     {
         actions.push(UiActionKind::Toggle);
     }
+    if pick_atspi_action_index(action_names, UiActionKind::Select).is_some() {
+        actions.push(UiActionKind::Select);
+    }
     if has_editable_text {
         actions.push(UiActionKind::SetText);
     }
-    if has_component {
+    if has_value {
+        actions.push(UiActionKind::SetValue);
+    }
+    if focusable {
         actions.push(UiActionKind::Focus);
     }
     actions
@@ -193,14 +240,16 @@ async fn run_snapshot(
 ) -> UiSnapshotResult {
     let started = Instant::now();
     if cancel.is_cancelled() {
-        return UiSnapshotResult::unavailable("ui_snapshot cancelled.", 0);
+        session.clear();
+        return UiSnapshotResult::unavailable("observe cancelled.", 0);
     }
 
     let a11y_conn = match AccessibilityConnection::new().await {
         Ok(c) => c,
         Err(err) => {
+            session.clear();
             return UiSnapshotResult::unavailable(
-                format!("AT-SPI bus unavailable ({err}); call screenshot instead."),
+                format!("AT-SPI bus unavailable ({err}); call see instead."),
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -209,8 +258,9 @@ async fn run_snapshot(
     let root = match a11y_conn.root_accessible_on_registry().await {
         Ok(r) => r,
         Err(err) => {
+            session.clear();
             return UiSnapshotResult::unavailable(
-                format!("AT-SPI root registry unavailable ({err}); call screenshot instead."),
+                format!("AT-SPI root registry unavailable ({err}); call see instead."),
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -219,8 +269,9 @@ async fn run_snapshot(
     let apps = match root.get_children().await {
         Ok(list) => list,
         Err(err) => {
+            session.clear();
             return UiSnapshotResult::unavailable(
-                format!("AT-SPI app list failed ({err}); call screenshot instead."),
+                format!("AT-SPI app list failed ({err}); call see instead."),
                 started.elapsed().as_millis() as u64,
             );
         }
@@ -310,10 +361,10 @@ async fn run_snapshot(
         let snapshot_id = session.record_snapshot(Vec::new());
         let hint = if let Some(ref app) = options.app {
             format!(
-                "No visible AT-SPI window matched app '{app}'. Check windows[] or call screenshot."
+                "No visible AT-SPI window matched app '{app}'. Check windows[] or call see."
             )
         } else {
-            "No visible AT-SPI window found; call screenshot instead.".into()
+            "No visible AT-SPI window found; call see instead.".into()
         };
         return UiSnapshotResult::empty_tree(
             snapshot_id,
@@ -327,6 +378,7 @@ async fn run_snapshot(
         );
     };
     let (best_win, win_bus, win_path) = candidates.swap_remove(best_idx);
+    let win_path_key = win_path.clone();
     let bounds_reliable = bounds_globally_reliable(
         best_win.screen_bounds,
         best_win.window_bounds,
@@ -352,7 +404,6 @@ async fn run_snapshot(
             && let Some(ref st) = state
             && !st.contains(State::Showing)
         {
-            // Prune invisible/off-screen subtrees when the toolkit populates State::Showing.
             continue;
         }
         let role = proxy
@@ -373,6 +424,12 @@ async fn run_snapshot(
             let has_component = ifaces
                 .as_ref()
                 .is_some_and(|s| s.contains(Interface::Component));
+            let has_value = ifaces
+                .as_ref()
+                .is_some_and(|s| s.contains(Interface::Value));
+            let has_text = ifaces
+                .as_ref()
+                .is_some_and(|s| s.contains(Interface::Text));
 
             let action_names = if has_action {
                 if let Some(ap) = action_proxy(conn, &bus, &path).await {
@@ -386,7 +443,66 @@ async fn run_snapshot(
             } else {
                 Vec::new()
             };
-            let actions = summarize_node_actions(&action_names, has_component, has_editable);
+            let focusable = has_component
+                && state
+                    .as_ref()
+                    .is_some_and(|s| s.contains(State::Focusable));
+            let actions =
+                summarize_node_actions(&action_names, focusable, has_editable, has_value);
+            let value = if has_value {
+                if let Some(vp) = value_proxy(conn, &bus, &path).await {
+                    vp.current_value().await.ok().map(|v| {
+                        if v.fract() == 0.0 {
+                            format!("{v:.0}")
+                        } else {
+                            format!("{v}")
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else if has_text && (has_editable || role == super::UiRole::Input) {
+                if let Some(tp) = text_proxy(conn, &bus, &path).await {
+                    match tp.character_count().await {
+                        Ok(count) if count > 0 => tp
+                            .get_text(0, count.min(MAX_READ_TEXT_CHARS))
+                            .await
+                            .ok(),
+                        Ok(_) => Some(String::new()),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let checked = if matches!(
+                role,
+                super::UiRole::Checkbox | super::UiRole::Toggle | super::UiRole::Radio
+            ) {
+                state.as_ref().map(|s| s.contains(State::Checked))
+            } else {
+                None
+            };
+            let selected = if matches!(
+                role,
+                super::UiRole::Tab | super::UiRole::ListItem | super::UiRole::Radio
+            ) {
+                state.as_ref().map(|s| s.contains(State::Selected))
+            } else {
+                None
+            };
+            let expanded = state.as_ref().and_then(|s| {
+                if s.contains(State::Expandable) || s.contains(State::Expanded) {
+                    Some(s.contains(State::Expanded))
+                } else {
+                    None
+                }
+            });
+            let enabled = state
+                .as_ref()
+                .is_none_or(|s| s.contains(State::Enabled) && s.contains(State::Sensitive));
             let screen_bounds = if has_component && bounds_reliable {
                 read_extents(conn, &bus, &path, CoordType::Screen).await
             } else {
@@ -400,12 +516,21 @@ async fn run_snapshot(
             let focused = state
                 .as_ref()
                 .is_some_and(|s| s.contains(State::Focused));
-            if !actions.is_empty() || (screen_bounds.width > 0 && screen_bounds.height > 0) {
+            if !actions.is_empty()
+                || value.is_some()
+                || (screen_bounds.width > 0 && screen_bounds.height > 0)
+            {
                 raw_elements.push(RawUiElement {
                     role,
                     name,
+                    depth: depth.min(u8::MAX as usize) as u8,
                     screen_bounds,
                     actions,
+                    value,
+                    checked,
+                    selected,
+                    expanded,
+                    enabled,
                     focused,
                     handle: A11yTargetHandle::LinuxAtspi {
                         bus_name: bus.clone(),
@@ -435,7 +560,17 @@ async fn run_snapshot(
     }
 
     let filtered = filter_and_project_elements(raw_elements, options, None, bounds_reliable);
-    let snapshot_id = session.record_snapshot(filtered.handles);
+    let window_key = Some((best_win.app.clone(), best_win.title.clone(), win_path_key));
+    let raw_handles: Vec<A11yTargetHandle> =
+        filtered.handles.into_iter().map(|(_, h)| h).collect();
+    let (snapshot_id, assigned_elements, diff) = session.record_observe(
+        window_key,
+        options.query.as_deref(),
+        filtered.elements,
+        raw_handles,
+        options.full,
+    );
+    session.set_last_app_filter(options.app.clone());
     let window = Some(UiWindow {
         app: best_win.app,
         title: best_win.title,
@@ -452,7 +587,7 @@ async fn run_snapshot(
         || children_truncated
         || walked >= MAX_A11Y_WALK_NODES;
 
-    if filtered.elements.is_empty() {
+    if assigned_elements.is_empty() {
         return UiSnapshotResult::empty_tree(
             snapshot_id,
             window,
@@ -461,31 +596,31 @@ async fn run_snapshot(
             filtered.coord_size,
             all_truncated,
             elapsed_ms,
-            "App exposed no accessible UI elements (common for Chromium/Electron without --force-renderer-accessibility, games, or canvases); check windows[] or call screenshot instead.",
+            "App exposed no accessible UI elements (common for Chromium/Electron without --force-renderer-accessibility, games, or canvases); check windows[] or call see instead.",
         );
     }
 
     let hint = if !bounds_reliable {
         Some(
-            "Floating Wayland window bounds omitted; use ui_act(ref, action) to interact with elements."
+            "Floating Wayland window bounds omitted; use semantic steps in act or plan to interact."
                 .into(),
         )
     } else {
         None
     };
 
-    UiSnapshotResult {
+    UiSnapshotResult::from_observe(
         snapshot_id,
-        status: UiSnapshotStatus::Ok,
         window,
-        windows: visible_summary,
-        coord_space: filtered.coord_space,
-        coord_size: filtered.coord_size,
-        elements: filtered.elements,
-        truncated: all_truncated,
+        visible_summary,
+        filtered.coord_space,
+        filtered.coord_size,
+        assigned_elements,
+        diff,
+        all_truncated,
         elapsed_ms,
         hint,
-    }
+    )
 }
 
 async fn run_act(
@@ -495,7 +630,12 @@ async fn run_act(
 ) -> UiActResult {
     let started = Instant::now();
     if cancel.is_cancelled() {
-        return UiActResult::unavailable(&req.ref_id, req.action, "ui_act cancelled.", 0);
+        return UiActResult::unavailable(
+            &req.ref_id,
+            req.action,
+            "semantic action cancelled.",
+            0,
+        );
     }
     let A11yTargetHandle::LinuxAtspi {
         bus_name,
@@ -524,7 +664,7 @@ async fn run_act(
     let conn = a11y_conn.connection();
 
     match req.action {
-        UiActionKind::Press | UiActionKind::Toggle => {
+        UiActionKind::Press | UiActionKind::Toggle | UiActionKind::Select => {
             let Some(proxy) = action_proxy(conn, bus_name, object_path).await else {
                 return UiActResult::failed(
                     &req.ref_id,
@@ -633,6 +773,44 @@ async fn run_act(
                 ),
             }
         }
+        UiActionKind::SetValue => {
+            let raw = req.text.as_deref().unwrap_or("");
+            let Ok(num) = raw.trim().parse::<f64>() else {
+                return UiActResult::failed(
+                    &req.ref_id,
+                    req.action,
+                    format!("set_value requires a numeric string, got '{raw}'"),
+                    started.elapsed().as_millis() as u64,
+                );
+            };
+            if !num.is_finite() {
+                return UiActResult::failed(
+                    &req.ref_id,
+                    req.action,
+                    format!("set_value requires a finite number, got '{raw}'"),
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            let Some(proxy) = value_proxy(conn, bus_name, object_path).await else {
+                return UiActResult::unsupported(
+                    &req.ref_id,
+                    req.action,
+                    "element does not support AT-SPI Value interface",
+                    started.elapsed().as_millis() as u64,
+                );
+            };
+            match proxy.set_current_value(num).await {
+                Ok(()) => {
+                    UiActResult::ok(&req.ref_id, req.action, started.elapsed().as_millis() as u64)
+                }
+                Err(err) => UiActResult::failed(
+                    &req.ref_id,
+                    req.action,
+                    format!("AT-SPI set_current_value failed: {err}"),
+                    started.elapsed().as_millis() as u64,
+                ),
+            }
+        }
     }
 }
 
@@ -652,10 +830,13 @@ impl A11yBackend for AtspiBackend {
             .await
             {
                 Ok(res) => res,
-                Err(_) => UiSnapshotResult::unavailable(
-                    "ui_snapshot timed out; call screenshot instead.",
-                    started.elapsed().as_millis() as u64,
-                ),
+                Err(_) => {
+                    session.clear();
+                    UiSnapshotResult::unavailable(
+                        "observe timed out; call see instead.",
+                        started.elapsed().as_millis() as u64,
+                    )
+                }
             }
         })
     }
@@ -668,7 +849,8 @@ impl A11yBackend for AtspiBackend {
     ) -> BoxFuture<'a, UiActResult> {
         Box::pin(async move {
             let started = Instant::now();
-            let Some(handle) = session.resolve_ref(&req.ref_id).cloned() else {
+            let Some(handle) = session.resolve_ref_checked(&req.ref_id, req.snapshot_id).cloned()
+            else {
                 return UiActResult::stale_ref(&req.ref_id, req.action, 0);
             };
             match tokio::time::timeout(
@@ -681,7 +863,7 @@ impl A11yBackend for AtspiBackend {
                 Err(_) => UiActResult::unavailable(
                     &req.ref_id,
                     req.action,
-                    "ui_act timed out.",
+                    "semantic action timed out.",
                     started.elapsed().as_millis() as u64,
                 ),
             }

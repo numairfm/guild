@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -85,6 +85,59 @@ struct EisReadView {
     disconnected_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ActorTimelineOp {
+    Key { evdev_keycode: u32, pressed: bool },
+    Button { evdev_code: u32, pressed: bool },
+    MotionAbsolute { x: f64, y: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ActorTimelineEvent {
+    pub at: Duration,
+    pub op: ActorTimelineOp,
+}
+
+pub(crate) struct TimelineCursorGuard {
+    pub idle_gap_threshold: Duration,
+    pub poll_interval: Duration,
+    pub tolerance_px: f64,
+    pub expected_cursor: Option<(f64, f64)>,
+    pub on_inject: Box<dyn FnMut() + Send>,
+    pub read_cursor: Box<dyn FnMut() -> Option<(f64, f64)> + Send>,
+}
+
+impl TimelineCursorGuard {
+    pub(crate) fn note_motion(&mut self, pos: (f64, f64)) {
+        self.expected_cursor = Some(pos);
+    }
+
+    pub(crate) fn note_inject(&mut self) {
+        (self.on_inject)();
+    }
+
+    pub(crate) fn cursor_moved(&mut self) -> bool {
+        let Some(expected) = self.expected_cursor else {
+            return false;
+        };
+        let Some(observed) = (self.read_cursor)() else {
+            return false;
+        };
+        let dx = observed.0 - expected.0;
+        let dy = observed.1 - expected.1;
+        (dx * dx + dy * dy).sqrt() > self.tolerance_px
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActorTimelineSummary {
+    pub events_played: usize,
+    pub max_late_ms: f64,
+    pub last_pointer_pos: Option<(f64, f64)>,
+    pub aborted: bool,
+    pub user_moved_mouse: bool,
+}
+
 enum EisCmd {
     MotionAbsolute {
         x: f64,
@@ -106,6 +159,15 @@ enum EisCmd {
         pressed: bool,
         reply: oneshot::Sender<Result<(), GuiBackendError>>,
     },
+    ReleaseAll {
+        reply: oneshot::Sender<Result<(), GuiBackendError>>,
+    },
+    PlayTimeline {
+        events: Vec<ActorTimelineEvent>,
+        cancel: CancellationToken,
+        cursor_guard: Option<TimelineCursorGuard>,
+        reply: oneshot::Sender<Result<ActorTimelineSummary, GuiBackendError>>,
+    },
     SetStreamSize {
         size: (u32, u32),
     },
@@ -120,9 +182,9 @@ struct ActorState {
     button_devs: Vec<ButtonEntry>,
     scroll_devs: Vec<ScrollEntry>,
     active_keyboard: Option<KeyboardEntry>,
-    /// Layout group updates received via `KeyboardModifiers` before the matching keyboard's
-    /// `DeviceAdded` finished (or keyed per device so non-active keyboards never corrupt state).
     pending_groups: HashMap<Device, u32>,
+    held_keys: BTreeSet<u32>,
+    held_buttons: BTreeSet<u32>,
     emulation_seq: u32,
     disconnected_reason: Option<String>,
     shared: Arc<Mutex<EisReadView>>,
@@ -140,6 +202,8 @@ impl ActorState {
             scroll_devs: Vec::new(),
             active_keyboard: None,
             pending_groups: HashMap::new(),
+            held_keys: BTreeSet::new(),
+            held_buttons: BTreeSet::new(),
             emulation_seq: 0,
             disconnected_reason: None,
             shared,
@@ -541,6 +605,43 @@ impl EisInput {
         })
         .await
     }
+
+    pub async fn release_all(&self) -> Result<(), GuiBackendError> {
+        self.send_cmd(|reply| EisCmd::ReleaseAll { reply }).await
+    }
+
+    pub async fn play_timeline(
+        &self,
+        events: Vec<ActorTimelineEvent>,
+        cancel: CancellationToken,
+        cursor_guard: Option<TimelineCursorGuard>,
+    ) -> Result<ActorTimelineSummary, GuiBackendError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(EisCmd::PlayTimeline {
+                events,
+                cancel,
+                cursor_guard,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                let view = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let reason = view
+                    .disconnected_reason
+                    .as_deref()
+                    .unwrap_or("EIS actor stopped");
+                GuiBackendError::Input(format!("EIS connection unavailable: {reason}"))
+            })?;
+        reply_rx.await.map_err(|_| {
+            let view = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let reason = view
+                .disconnected_reason
+                .as_deref()
+                .unwrap_or("EIS actor closed before replying");
+            GuiBackendError::Input(format!("EIS connection unavailable: {reason}"))
+        })?
+    }
 }
 
 impl Drop for EisInput {
@@ -571,7 +672,6 @@ async fn run_eis_actor(
 
     let init_deadline = tokio::time::Instant::now() + EIS_INIT_TIMEOUT;
 
-    // Phase 1: EIS handshake — bounded by the SAME `init_deadline` and cancellable by `shutdown`.
     let handshake_res = tokio::select! {
         biased;
         _ = shutdown.cancelled() => {
@@ -601,7 +701,6 @@ async fn run_eis_actor(
     let mut ready_tx = Some(ready_tx);
     let mut scroll_grace_deadline: Option<tokio::time::Instant> = None;
 
-    // Phase 2: Wait for devices, keymap, `DeviceResumed`, `start_emulating`, and scroll (with grace).
     loop {
         if state.has_core_devices_ready() {
             if state.has_scroll_ready() {
@@ -637,7 +736,6 @@ async fn run_eis_actor(
             }
             _ = tokio::time::sleep_until(wait_until) => {
                 if state.has_core_devices_ready() {
-                    // Scroll grace expired without a separate scroll device; proceed cleanly.
                     state.sync_health();
                     if let Some(tx) = ready_tx.take() {
                         let _ = tx.send(Ok(()));
@@ -668,9 +766,6 @@ async fn run_eis_actor(
         }
     }
 
-    // Phase 3: Steady-state single-owner actor loop.
-    // All events (including Ping replies) and all input commands + frames execute sequentially here,
-    // making wire interleaving between `key()`/`motion()` and `frame()` structurally impossible.
     loop {
         tokio::select! {
             biased;
@@ -698,7 +793,16 @@ async fn run_eis_actor(
             },
             cmd = cmd_rx.recv() => match cmd {
                 Some(cmd) => {
-                    let fatal = handle_cmd(&ctx, &write_fd, &conn, &mut state, &shutdown, cmd).await;
+                    let fatal = handle_cmd(
+                        &ctx,
+                        &write_fd,
+                        &conn,
+                        &mut state,
+                        &shutdown,
+                        &mut events,
+                        cmd,
+                    )
+                    .await;
                     if fatal {
                         break;
                     }
@@ -708,8 +812,8 @@ async fn run_eis_actor(
         }
     }
 
-    // Best-effort stop_emulating on clean shutdown.
     if state.disconnected_reason.is_none() {
+        release_all_sync(&ctx, &conn, &mut state);
         for dev in state.emulating_devices.drain() {
             dev.device().stop_emulating(conn.serial());
         }
@@ -718,14 +822,161 @@ async fn run_eis_actor(
     state.mark_disconnected("EIS connection closed".into());
 }
 
-async fn handle_cmd(
+fn emit_release_all(conn: &Connection, state: &mut ActorState) -> (Vec<u32>, Vec<u32>) {
+    let mut sent_keys = Vec::new();
+    if !state.held_keys.is_empty()
+        && let Some(entry) = state.active_keyboard.as_ref()
+        && state.is_device_ready(&entry.dev)
+    {
+        sent_keys = std::mem::take(&mut state.held_keys)
+            .into_iter()
+            .rev()
+            .collect();
+        for &kc in &sent_keys {
+            entry.iface.key(kc, ei::keyboard::KeyState::Released);
+        }
+        entry
+            .dev
+            .device()
+            .frame(conn.serial(), monotonic_micros());
+    }
+    let mut sent_buttons = Vec::new();
+    if !state.held_buttons.is_empty()
+        && let Some(entry) = state
+            .button_devs
+            .iter()
+            .find(|b| state.is_device_ready(&b.dev))
+    {
+        sent_buttons = std::mem::take(&mut state.held_buttons)
+            .into_iter()
+            .rev()
+            .collect();
+        for &code in &sent_buttons {
+            entry.iface.button(code, ei::button::ButtonState::Released);
+        }
+        entry
+            .dev
+            .device()
+            .frame(conn.serial(), monotonic_micros());
+    }
+    (sent_keys, sent_buttons)
+}
+
+fn release_all_sync(ctx: &ei::Context, conn: &Connection, state: &mut ActorState) -> bool {
+    let (keys, buttons) = emit_release_all(conn, state);
+    let emitted = !keys.is_empty() || !buttons.is_empty();
+    if emitted {
+        let _ = ctx.flush();
+    }
+    emitted
+}
+
+async fn release_all_flushed(
     ctx: &ei::Context,
     write_fd: &AsyncFd<OwnedFd>,
     conn: &Connection,
     state: &mut ActorState,
     shutdown: &CancellationToken,
+) -> Result<(), GuiBackendError> {
+    let (keys, buttons) = emit_release_all(conn, state);
+    if !keys.is_empty() || !buttons.is_empty() {
+        let res = flush_context(ctx, write_fd, shutdown, "release all held inputs").await;
+        if let Err(err) = res {
+            if !is_fatal_flush_err(&Err(err.clone())) {
+                for kc in keys {
+                    state.held_keys.insert(kc);
+                }
+                for code in buttons {
+                    state.held_buttons.insert(code);
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn record_if_fatal(state: &mut ActorState, res: &Result<(), GuiBackendError>) -> bool {
+    let fatal = is_fatal_flush_err(res);
+    if let Err(err) = res
+        && fatal
+    {
+        state.mark_disconnected(err.to_string());
+    }
+    fatal
+}
+
+impl ActorState {
+    fn queue_button(
+        &mut self,
+        evdev_code: u32,
+        pressed: bool,
+    ) -> Result<ei::Device, GuiBackendError> {
+        let Some(entry) = self
+            .button_devs
+            .iter()
+            .find(|b| self.is_device_ready(&b.dev))
+        else {
+            return Err(GuiBackendError::Input(
+                "EIS button device unavailable or paused".into(),
+            ));
+        };
+        let btn_state = if pressed {
+            ei::button::ButtonState::Press
+        } else {
+            ei::button::ButtonState::Released
+        };
+        entry.iface.button(evdev_code, btn_state);
+        if pressed {
+            self.held_buttons.insert(evdev_code);
+        } else {
+            self.held_buttons.remove(&evdev_code);
+        }
+        Ok(entry.dev.device().clone())
+    }
+
+    fn queue_key(
+        &mut self,
+        evdev_keycode: u32,
+        pressed: bool,
+    ) -> Result<ei::Device, GuiBackendError> {
+        let entry = self
+            .active_keyboard
+            .as_ref()
+            .ok_or_else(|| GuiBackendError::Input("EIS keyboard device unavailable".into()))?;
+        if !self.is_device_ready(&entry.dev) {
+            return Err(GuiBackendError::Input(
+                "EIS keyboard device is paused".into(),
+            ));
+        }
+        let key_state = if pressed {
+            ei::keyboard::KeyState::Press
+        } else {
+            ei::keyboard::KeyState::Released
+        };
+        entry.iface.key(evdev_keycode, key_state);
+        if pressed {
+            self.held_keys.insert(evdev_keycode);
+        } else {
+            self.held_keys.remove(&evdev_keycode);
+        }
+        Ok(entry.dev.device().clone())
+    }
+}
+
+async fn handle_cmd<S, E>(
+    ctx: &ei::Context,
+    write_fd: &AsyncFd<OwnedFd>,
+    conn: &Connection,
+    state: &mut ActorState,
+    shutdown: &CancellationToken,
+    events_stream: &mut S,
     cmd: EisCmd,
-) -> bool {
+) -> bool
+where
+    S: futures_util::Stream<Item = Result<EiEvent, E>> + Unpin,
+    E: std::fmt::Display,
+{
     match cmd {
         EisCmd::SetStreamSize { size } => {
             state.target.stream_size = size;
@@ -759,35 +1010,12 @@ async fn handle_cmd(
         } => {
             let res = async {
                 ensure_connected(state)?;
-                if state.button_devs.is_empty() {
-                    return Err(GuiBackendError::Input(
-                        "EIS button device unavailable".into(),
-                    ));
-                }
-                let entry = state
-                    .button_devs
-                    .iter()
-                    .find(|b| state.is_device_ready(&b.dev))
-                    .ok_or_else(|| GuiBackendError::Input("EIS button device is paused".into()))?;
-                let btn_state = if pressed {
-                    ei::button::ButtonState::Press
-                } else {
-                    ei::button::ButtonState::Released
-                };
-                entry.iface.button(evdev_code, btn_state);
-                entry
-                    .dev
-                    .device()
-                    .frame(conn.serial(), monotonic_micros());
+                let dev = state.queue_button(evdev_code, pressed)?;
+                dev.frame(conn.serial(), monotonic_micros());
                 flush_context(ctx, write_fd, shutdown, "pointer button").await
             }
             .await;
-            let fatal = is_fatal_flush_err(&res);
-            if let Err(err) = &res
-                && fatal
-            {
-                state.mark_disconnected(err.to_string());
-            }
+            let fatal = record_if_fatal(state, &res);
             let _ = reply.send(res);
             fatal
         }
@@ -828,37 +1056,271 @@ async fn handle_cmd(
         } => {
             let res = async {
                 ensure_connected(state)?;
-                let entry = state.active_keyboard.as_ref().ok_or_else(|| {
-                    GuiBackendError::Input("EIS keyboard device unavailable".into())
-                })?;
-                if !state.is_device_ready(&entry.dev) {
-                    return Err(GuiBackendError::Input(
-                        "EIS keyboard device is paused".into(),
-                    ));
-                }
-                let key_state = if pressed {
-                    ei::keyboard::KeyState::Press
-                } else {
-                    ei::keyboard::KeyState::Released
-                };
-                entry.iface.key(evdev_keycode, key_state);
-                entry
-                    .dev
-                    .device()
-                    .frame(conn.serial(), monotonic_micros());
+                let dev = state.queue_key(evdev_keycode, pressed)?;
+                dev.frame(conn.serial(), monotonic_micros());
                 flush_context(ctx, write_fd, shutdown, "keyboard key").await
             }
             .await;
-            let fatal = is_fatal_flush_err(&res);
-            if let Err(err) = &res
-                && fatal
-            {
-                state.mark_disconnected(err.to_string());
-            }
+            let fatal = record_if_fatal(state, &res);
+            let _ = reply.send(res);
+            fatal
+        }
+        EisCmd::ReleaseAll { reply } => {
+            let res = if state.disconnected_reason.is_some() {
+                state.held_keys.clear();
+                state.held_buttons.clear();
+                Ok(())
+            } else {
+                release_all_flushed(ctx, write_fd, conn, state, shutdown).await
+            };
+            let fatal = record_if_fatal(state, &res);
+            let _ = reply.send(res);
+            fatal
+        }
+        EisCmd::PlayTimeline {
+            events,
+            cancel,
+            cursor_guard,
+            reply,
+        } => {
+            let (res, fatal) = play_timeline_in_actor(
+                ctx,
+                write_fd,
+                conn,
+                state,
+                shutdown,
+                events_stream,
+                &events,
+                &cancel,
+                cursor_guard,
+            )
+            .await;
             let _ = reply.send(res);
             fatal
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn play_timeline_in_actor<S, E>(
+    ctx: &ei::Context,
+    write_fd: &AsyncFd<OwnedFd>,
+    conn: &Connection,
+    state: &mut ActorState,
+    shutdown: &CancellationToken,
+    events_stream: &mut S,
+    events: &[ActorTimelineEvent],
+    cancel: &CancellationToken,
+    mut cursor_guard: Option<TimelineCursorGuard>,
+) -> (Result<ActorTimelineSummary, GuiBackendError>, bool)
+where
+    S: futures_util::Stream<Item = Result<EiEvent, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    if let Err(err) = ensure_connected(state) {
+        return (Err(err), false);
+    }
+    let start = tokio::time::Instant::now();
+    let mut events_played = 0usize;
+    let mut max_late_ms = 0.0f64;
+    let mut last_pointer_pos: Option<(f64, f64)> = None;
+    let mut idx = 0usize;
+    let mut aborted = false;
+    let mut user_moved_mouse = false;
+
+    while idx < events.len() {
+        let target_at = events[idx].at;
+        let due = start + target_at;
+        let now = tokio::time::Instant::now();
+        let gap = due.saturating_duration_since(now);
+        let poll_this_gap = cursor_guard
+            .as_ref()
+            .is_some_and(|g| gap > g.idle_gap_threshold);
+        if poll_this_gap && cursor_guard.as_mut().is_some_and(TimelineCursorGuard::cursor_moved) {
+            aborted = true;
+            user_moved_mouse = true;
+            break;
+        }
+        let poll_interval = cursor_guard
+            .as_ref()
+            .map(|g| g.poll_interval.max(Duration::from_millis(1)));
+        let mut next_poll = if poll_this_gap {
+            poll_interval.map(|p| (now + p).min(due))
+        } else {
+            None
+        };
+        while tokio::time::Instant::now() < due {
+            let wait_until = next_poll.map_or(due, |p| p.min(due));
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    aborted = true;
+                    break;
+                }
+                _ = cancel.cancelled() => {
+                    aborted = true;
+                    break;
+                }
+                item = events_stream.next() => match item {
+                    Some(Ok(ev)) => {
+                        if let Err(err) = handle_ei_event(ctx, write_fd, conn, state, shutdown, ev).await {
+                            state.mark_disconnected(err.to_string());
+                            return (Err(err), true);
+                        }
+                        if state.disconnected_reason.is_some() {
+                            return (
+                                Err(GuiBackendError::Input(
+                                    state.disconnected_reason.clone().unwrap_or_else(|| "EIS disconnected".into()),
+                                )),
+                                true,
+                            );
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let msg = format!("EIS event stream error: {err}");
+                        state.mark_disconnected(msg.clone());
+                        return (Err(GuiBackendError::Input(msg)), true);
+                    }
+                    None => {
+                        state.mark_disconnected("EIS connection closed".into());
+                        return (Err(GuiBackendError::Input("EIS connection closed".into())), true);
+                    }
+                },
+                _ = tokio::time::sleep_until(wait_until) => {
+                    if poll_this_gap {
+                        if cursor_guard.as_mut().is_some_and(TimelineCursorGuard::cursor_moved) {
+                            aborted = true;
+                            user_moved_mouse = true;
+                            break;
+                        }
+                        let tick_now = tokio::time::Instant::now();
+                        if tick_now >= due {
+                            break;
+                        }
+                        next_poll = poll_interval.map(|p| (tick_now + p).min(due));
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if aborted || shutdown.is_cancelled() || cancel.is_cancelled() {
+            aborted = true;
+            break;
+        }
+        let late_ms = tokio::time::Instant::now()
+            .saturating_duration_since(due)
+            .as_secs_f64()
+            * 1000.0;
+        if late_ms > max_late_ms {
+            max_late_ms = late_ms;
+        }
+
+        let batch_start = idx;
+        while idx < events.len() && events[idx].at == target_at {
+            idx += 1;
+        }
+        let mut frame_devs: Vec<ei::Device> = Vec::new();
+        let mut push_dev = |dev: ei::Device| {
+            if !frame_devs.contains(&dev) {
+                frame_devs.push(dev);
+            }
+        };
+        let mut batch_err: Option<GuiBackendError> = None;
+        let mut batch_injected_pointer = false;
+
+        for ev in &events[batch_start..idx] {
+            match ev.op {
+                ActorTimelineOp::MotionAbsolute { x, y } => match state.resolve_pointer_target(x, y)
+                {
+                    Ok((entry, mx, my)) => {
+                        entry.iface.motion_absolute(mx, my);
+                        push_dev(entry.dev.device().clone());
+                        last_pointer_pos = Some((x, y));
+                        if let Some(guard) = cursor_guard.as_mut() {
+                            guard.note_motion((x, y));
+                        }
+                        batch_injected_pointer = true;
+                        events_played += 1;
+                    }
+                    Err(err) => {
+                        batch_err = Some(err);
+                        break;
+                    }
+                },
+                ActorTimelineOp::Button {
+                    evdev_code,
+                    pressed,
+                } => match state.queue_button(evdev_code, pressed) {
+                    Ok(dev) => {
+                        push_dev(dev);
+                        if pressed {
+                            batch_injected_pointer = true;
+                        }
+                        events_played += 1;
+                    }
+                    Err(err) => {
+                        batch_err = Some(err);
+                        break;
+                    }
+                },
+                ActorTimelineOp::Key {
+                    evdev_keycode,
+                    pressed,
+                } => match state.queue_key(evdev_keycode, pressed) {
+                    Ok(dev) => {
+                        push_dev(dev);
+                        events_played += 1;
+                    }
+                    Err(err) => {
+                        batch_err = Some(err);
+                        break;
+                    }
+                },
+            }
+        }
+
+        if !frame_devs.is_empty() {
+            if batch_injected_pointer
+                && let Some(guard) = cursor_guard.as_mut()
+            {
+                guard.note_inject();
+            }
+            let ts = monotonic_micros();
+            let serial = conn.serial();
+            for dev in frame_devs {
+                dev.frame(serial, ts);
+            }
+            let flush_res = flush_context(ctx, write_fd, shutdown, "timeline batch").await;
+            if let Err(err) = flush_res {
+                let fatal = record_if_fatal(state, &Err(err.clone()));
+                if !fatal {
+                    let _ = release_all_flushed(ctx, write_fd, conn, state, shutdown).await;
+                }
+                return (Err(err), fatal);
+            }
+        }
+        if let Some(err) = batch_err {
+            let _ = release_all_flushed(ctx, write_fd, conn, state, shutdown).await;
+            return (Err(err), false);
+        }
+    }
+
+    if let Err(err) = release_all_flushed(ctx, write_fd, conn, state, shutdown).await {
+        let fatal = record_if_fatal(state, &Err(err.clone()));
+        return (Err(err), fatal);
+    }
+
+    (
+        Ok(ActorTimelineSummary {
+            events_played,
+            max_late_ms,
+            last_pointer_pos,
+            aborted,
+            user_moved_mouse,
+        }),
+        false,
+    )
 }
 
 fn ensure_connected(state: &ActorState) -> Result<(), GuiBackendError> {
@@ -1295,11 +1757,13 @@ mod tests {
         (dev, kbd)
     }
 
+    type TestRegionSpec<'a> = (u32, u32, u32, u32, f32, Option<&'a str>);
+
     fn add_pointer_abs(
         seat: &eis::Seat,
         dev_ver: u32,
         name: &str,
-        regions: &[(u32, u32, u32, u32, f32, Option<&str>)],
+        regions: &[TestRegionSpec<'_>],
         with_button: bool,
         with_scroll: bool,
         ctx: &eis::Context,
@@ -1563,10 +2027,10 @@ mod tests {
                             eis::pointer_absolute::Request::MotionAbsolute { .. },
                         )
                         | eis::Request::Button(_, eis::button::Request::Button { .. })
-                        | eis::Request::Scroll(_, eis::scroll::Request::ScrollDiscrete { .. }) => {
-                            if is_paused {
-                                *pv_bg.lock().unwrap() += 1;
-                            }
+                        | eis::Request::Scroll(_, eis::scroll::Request::ScrollDiscrete { .. })
+                            if is_paused =>
+                        {
+                            *pv_bg.lock().unwrap() += 1;
                         }
                         _ => {}
                     }
@@ -2174,5 +2638,248 @@ mod tests {
         server_thread.join().unwrap();
 
         assert_eq!(*kbd_routed.lock().unwrap(), vec!["kbd-0".to_owned()]);
+    }
+
+    async fn with_test_eis_server<F, Fut>(body: F) -> Vec<(u32, eis::keyboard::KeyState)>
+    where
+        F: FnOnce(EisInput) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (client_fd, server_sock) = make_socketpair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let key_events = Arc::new(Mutex::new(Vec::<(u32, eis::keyboard::KeyState)>::new()));
+        let ke_bg = Arc::clone(&key_events);
+
+        let server_thread = std::thread::spawn(move || {
+            let ctx = eis::Context::new(server_sock).expect("ctx");
+            let resp = run_server_handshake(&ctx);
+            let dev_ver = *resp.negotiated_interfaces.get("ei_device").unwrap_or(&1);
+            let seat = setup_seat(&resp.connection, &ctx);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if drain_server(&ctx)
+                    .iter()
+                    .any(|r| matches!(r, eis::Request::Seat(_, eis::seat::Request::Bind { .. })))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = add_keyboard(&seat, dev_ver, "kbd", Some(("us", "")), &ctx);
+            let _ = add_pointer_abs(
+                &seat,
+                dev_ver,
+                "ptr",
+                &[(0, 0, 1920, 1080, 1.0, None)],
+                true,
+                true,
+                &ctx,
+            );
+            let mut serial = 2u32;
+            while !stop_bg.load(Ordering::Relaxed) {
+                for req in drain_server(&ctx) {
+                    match req {
+                        eis::Request::Device(d, eis::device::Request::Ready) => {
+                            d.resumed(serial);
+                            serial += 1;
+                            let _ = ctx.flush();
+                        }
+                        eis::Request::Keyboard(_, eis::keyboard::Request::Key { key, state }) => {
+                            ke_bg.lock().unwrap().push((key, state));
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let eis = EisInput::connect(client_fd, PointerTarget::default())
+            .await
+            .expect("connect");
+        body(eis).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stop.store(true, Ordering::Relaxed);
+        server_thread.join().unwrap();
+        key_events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn timeline_idle_gap_over_120ms_aborts_on_mouse_move_and_releases_held_key() {
+        let keys = with_test_eis_server(|eis| async move {
+            let cursor = Arc::new(Mutex::new(Some((100.0, 100.0))));
+            let cursor_read = Arc::clone(&cursor);
+            let cursor_move = Arc::clone(&cursor);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                *cursor_move.lock().unwrap() = Some((140.0, 100.0));
+            });
+
+            let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
+                poll_interval: Duration::from_millis(15),
+                tolerance_px: 12.0,
+                expected_cursor: Some((100.0, 100.0)),
+                on_inject: Box::new(|| {}),
+                read_cursor: Box::new(move || *cursor_read.lock().unwrap()),
+            };
+            let events = vec![
+                ActorTimelineEvent {
+                    at: Duration::ZERO,
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: true,
+                    },
+                },
+                ActorTimelineEvent {
+                    at: Duration::from_millis(400),
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: false,
+                    },
+                },
+                ActorTimelineEvent {
+                    at: Duration::from_millis(450),
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 31,
+                        pressed: true,
+                    },
+                },
+            ];
+            let summary = eis
+                .play_timeline(events, CancellationToken::new(), Some(guard))
+                .await
+                .expect("play_timeline");
+            assert!(summary.aborted, "expected aborted=true, got {summary:?}");
+            assert!(
+                summary.user_moved_mouse,
+                "expected user_moved_mouse=true, got {summary:?}"
+            );
+            assert_eq!(summary.events_played, 1, "remaining events must not play");
+            eis.close();
+        })
+        .await;
+
+        assert_eq!(
+            keys,
+            vec![
+                (30, eis::keyboard::KeyState::Press),
+                (30, eis::keyboard::KeyState::Released),
+            ],
+            "held key must be released on mouse-move abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeline_short_gap_at_or_under_120ms_does_not_abort() {
+        let keys = with_test_eis_server(|eis| async move {
+            let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
+                poll_interval: Duration::from_millis(10),
+                tolerance_px: 12.0,
+                expected_cursor: Some((100.0, 100.0)),
+                on_inject: Box::new(|| {}),
+                read_cursor: Box::new(|| Some((300.0, 300.0))),
+            };
+            let events = vec![
+                ActorTimelineEvent {
+                    at: Duration::ZERO,
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: true,
+                    },
+                },
+                ActorTimelineEvent {
+                    at: Duration::from_millis(60),
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: false,
+                    },
+                },
+                ActorTimelineEvent {
+                    at: Duration::from_millis(110),
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 31,
+                        pressed: true,
+                    },
+                },
+            ];
+            let summary = eis
+                .play_timeline(events, CancellationToken::new(), Some(guard))
+                .await
+                .expect("play_timeline");
+            assert!(!summary.aborted, "short gaps must not abort: {summary:?}");
+            assert!(!summary.user_moved_mouse);
+            assert_eq!(summary.events_played, 3);
+            eis.close();
+        })
+        .await;
+
+        assert_eq!(
+            keys,
+            vec![
+                (30, eis::keyboard::KeyState::Press),
+                (30, eis::keyboard::KeyState::Released),
+                (31, eis::keyboard::KeyState::Press),
+                (31, eis::keyboard::KeyState::Released),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn timeline_none_cursor_inside_grace_does_not_abort_and_records_inject() {
+        let keys = with_test_eis_server(|eis| async move {
+            let injected = Arc::new(Mutex::new(0usize));
+            let injected_cb = Arc::clone(&injected);
+            let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
+                poll_interval: Duration::from_millis(15),
+                tolerance_px: 12.0,
+                expected_cursor: Some((100.0, 100.0)),
+                on_inject: Box::new(move || {
+                    *injected_cb.lock().unwrap() += 1;
+                }),
+                read_cursor: Box::new(|| None),
+            };
+            let events = vec![
+                ActorTimelineEvent {
+                    at: Duration::ZERO,
+                    op: ActorTimelineOp::MotionAbsolute { x: 250.0, y: 250.0 },
+                },
+                ActorTimelineEvent {
+                    at: Duration::ZERO,
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: true,
+                    },
+                },
+                ActorTimelineEvent {
+                    at: Duration::from_millis(200),
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: 30,
+                        pressed: false,
+                    },
+                },
+            ];
+            let summary = eis
+                .play_timeline(events, CancellationToken::new(), Some(guard))
+                .await
+                .expect("play_timeline");
+            assert!(!summary.aborted, "None cursor during grace must not abort");
+            assert!(!summary.user_moved_mouse);
+            assert_eq!(summary.events_played, 3);
+            assert_eq!(*injected.lock().unwrap(), 1);
+            eis.close();
+        })
+        .await;
+
+        assert_eq!(
+            keys,
+            vec![
+                (30, eis::keyboard::KeyState::Press),
+                (30, eis::keyboard::KeyState::Released),
+            ]
+        );
     }
 }

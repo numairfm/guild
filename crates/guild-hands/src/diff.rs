@@ -160,14 +160,7 @@ pub enum DiffError {
     Encode(String),
 }
 
-/// Encodes a cropped region as JPEG, upscaling small crops up to `max_upscale`x
-/// (capped by `max_width_px`) so tiny text and icons remain readable.
-pub fn encode_crop_frame(
-    frame: &RawFrame,
-    max_width_px: u32,
-    jpeg_quality: u8,
-    max_upscale: u32,
-) -> Result<EncodedFrame, DiffError> {
+fn validate_frame_rgba(frame: &RawFrame) -> Result<(), DiffError> {
     if frame.width == 0 || frame.height == 0 {
         return Err(DiffError::EmptyFrame);
     }
@@ -181,6 +174,18 @@ pub fn encode_crop_frame(
             actual: frame.rgba.len(),
         });
     }
+    Ok(())
+}
+
+/// Encodes a cropped region as JPEG, upscaling small crops up to `max_upscale`x
+/// (capped by `max_width_px`) so tiny text and icons remain readable.
+pub fn encode_crop_frame(
+    frame: &RawFrame,
+    max_width_px: u32,
+    jpeg_quality: u8,
+    max_upscale: u32,
+) -> Result<EncodedFrame, DiffError> {
+    validate_frame_rgba(frame)?;
 
     let max_dim = frame.width.max(frame.height);
     let upscale = if max_width_px > 0 && max_dim < max_width_px && max_upscale > 1 {
@@ -230,19 +235,7 @@ pub fn encode_frame(
     max_width_px: u32,
     jpeg_quality: u8,
 ) -> Result<EncodedFrame, DiffError> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err(DiffError::EmptyFrame);
-    }
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or(DiffError::DimensionOverflow)?;
-    if frame.rgba.len() != expected {
-        return Err(DiffError::BufferLengthMismatch {
-            expected,
-            actual: frame.rgba.len(),
-        });
-    }
+    validate_frame_rgba(frame)?;
 
     let rgba_img: ImageBuffer<Rgba<u8>, _> =
         ImageBuffer::from_raw(frame.width, frame.height, frame.rgba.as_slice())
@@ -290,7 +283,19 @@ pub fn encode_frame(
     })
 }
 
-pub fn frame_diff_ratio(prev: &RawFrame, next: &RawFrame, cfg: &FrameDiffConfig) -> f32 {
+/// Computes the fraction of sampled pixels that changed between `prev` and `next`
+/// inside `rect` (frame pixel coordinates, clipped to frame bounds).
+///
+/// Uses `sample_stride = 1` automatically for small regions (`<= 1024` pixels) so
+/// `changed_pct` stays accurate instead of sampling only 0 to 3 diagonal pixels.
+/// Returns `0.0` when the clipped region is empty (never `NaN`), and `1.0` when
+/// frames differ in dimensions or have invalid buffer lengths.
+pub fn frame_diff_ratio_in_rect(
+    prev: &RawFrame,
+    next: &RawFrame,
+    rect: crate::coords::RectPx,
+    cfg: &FrameDiffConfig,
+) -> f32 {
     if prev.width != next.width || prev.height != next.height {
         return 1.0;
     }
@@ -305,14 +310,31 @@ pub fn frame_diff_ratio(prev: &RawFrame, next: &RawFrame, cfg: &FrameDiffConfig)
     if prev.rgba.len() != expected_len || next.rgba.len() != expected_len {
         return 1.0;
     }
-    let stride = cfg.sample_stride.max(1);
+    if rect.width <= 0 || rect.height <= 0 {
+        return 0.0;
+    }
+    let x0 = rect.x.max(0) as usize;
+    let y0 = rect.y.max(0) as usize;
+    let x1 = (rect.x.saturating_add(rect.width).max(0) as usize).min(width);
+    let y1 = (rect.y.saturating_add(rect.height).max(0) as usize).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+
+    let area = (x1 - x0).saturating_mul(y1 - y0);
+    let stride = if area <= 1024 {
+        1
+    } else {
+        cfg.sample_stride.max(1)
+    };
     let mut sampled = 0usize;
     let mut changed = 0usize;
 
-    for y in 0..height {
+    for y in y0..y1 {
         let row_start = y * width;
-        let mut x = y % stride;
-        while x < width {
+        let offset = (y - y0) % stride;
+        let mut x = x0 + offset;
+        while x < x1 {
             let off = (row_start + x) * 4;
             let dr = prev.rgba[off].abs_diff(next.rgba[off]);
             let dg = prev.rgba[off + 1].abs_diff(next.rgba[off + 1]);
@@ -328,7 +350,24 @@ pub fn frame_diff_ratio(prev: &RawFrame, next: &RawFrame, cfg: &FrameDiffConfig)
         }
     }
 
-    changed as f32 / sampled as f32
+    if sampled == 0 {
+        0.0
+    } else {
+        changed as f32 / sampled as f32
+    }
+}
+
+pub fn frame_diff_ratio(prev: &RawFrame, next: &RawFrame, cfg: &FrameDiffConfig) -> f32 {
+    if prev.width > i32::MAX as u32 || prev.height > i32::MAX as u32 {
+        return 1.0;
+    }
+    let full = crate::coords::RectPx {
+        x: 0,
+        y: 0,
+        width: prev.width as i32,
+        height: prev.height as i32,
+    };
+    frame_diff_ratio_in_rect(prev, next, full, cfg)
 }
 
 pub fn frames_changed(prev: &RawFrame, next: &RawFrame, cfg: &FrameDiffConfig) -> bool {
@@ -513,5 +552,66 @@ mod tests {
         };
         let a = RawFrame::solid_rgba(4, 4, [0, 0, 0, 255]);
         assert_eq!(frame_diff_ratio(&a, &a, &max_stride), 0.0);
+    }
+
+    #[test]
+    fn frame_diff_ratio_in_rect_isolates_region_uses_stride_one_on_small_rects_and_clips() {
+        use crate::coords::RectPx;
+        let cfg = FrameDiffConfig::default();
+        let a = RawFrame::solid_rgba(200, 100, [10, 10, 10, 255]);
+        let mut b = a.clone();
+        let off = (10 * 200 + 10) * 4;
+        b.rgba[off..off + 3].copy_from_slice(&[250, 250, 250]);
+
+        let r_hit = frame_diff_ratio_in_rect(
+            &a,
+            &b,
+            RectPx {
+                x: 10,
+                y: 10,
+                width: 2,
+                height: 2,
+            },
+            &cfg,
+        );
+        assert!((r_hit - 0.25).abs() < f32::EPSILON);
+
+        let r_miss = frame_diff_ratio_in_rect(
+            &a,
+            &b,
+            RectPx {
+                x: 50,
+                y: 50,
+                width: 40,
+                height: 40,
+            },
+            &cfg,
+        );
+        assert_eq!(r_miss, 0.0);
+
+        let r_oob = frame_diff_ratio_in_rect(
+            &a,
+            &b,
+            RectPx {
+                x: 500,
+                y: 500,
+                width: 20,
+                height: 20,
+            },
+            &cfg,
+        );
+        assert_eq!(r_oob, 0.0);
+        let r_empty = frame_diff_ratio_in_rect(
+            &a,
+            &b,
+            RectPx {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            },
+            &cfg,
+        );
+        assert_eq!(r_empty, 0.0);
     }
 }

@@ -28,8 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::BoxFuture;
 use crate::diff::RawFrame;
-use crate::eis_input::{EisInput, PointerTarget};
-use crate::hands::{BackendOp, ClickButton, GuiBackend, GuiBackendError, ResolvedAction};
+use crate::eis_input::{EisInput, PointerTarget, TimelineCursorGuard};
+use crate::hands::{
+    BackendOp, ClickButton, DEFAULT_HANDS_SETTLE_POLL_MS, DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
+    DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS, GuiBackend, GuiBackendError, ResolvedAction,
+};
 use crate::keymap::{
     XK_ALT_L, XK_CONTROL_L, XK_SHIFT_L, XK_SPACE, XK_SUPER_L, char_to_keysym, send_key_chord,
     send_key_events_with_cancel,
@@ -46,7 +49,7 @@ const CURSOR_POST_INJECT_GRACE: Duration = Duration::from_millis(100);
 // Discrete scroll step in libei v120 units (one wheel notch = 120).
 const EIS_SCROLL_NOTCH_V120: i32 = 120;
 
-// Linux evdev button codes required by org.freedesktop.portal.RemoteDesktop.NotifyPointerButton.
+// Linux evdev button codes used by EIS pointer button events.
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
@@ -242,7 +245,7 @@ impl WaylandPortalBackend {
             let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
             let shared_pw = Arc::clone(&shared);
             let pw_thread = std::thread::Builder::new()
-                .name("avalanche-gui-pw".into())
+                .name("guild-gui-pw".into())
                 .spawn(move || {
                     if let Err(err) = run_pipewire_loop(pw_fd, stream_node_id, quit_rx, &shared_pw)
                     {
@@ -493,9 +496,225 @@ impl GuiBackend for WaylandPortalBackend {
             None
         }
     }
+
+    fn execute_timeline<'a>(
+        &'a self,
+        events: &'a [crate::hands::TimelineEvent],
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::hands::TimelineSummary, GuiBackendError>> {
+        self.execute_timeline_with_expected(events, None, cancel)
+    }
+
+    fn execute_timeline_with_expected<'a>(
+        &'a self,
+        events: &'a [crate::hands::TimelineEvent],
+        expected_cursor: Option<(f64, f64)>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::hands::TimelineSummary, GuiBackendError>> {
+        Box::pin(async move {
+            self.execute_timeline_impl(events, expected_cursor, cancel)
+                .await
+        })
+    }
+
+    fn release_all_inputs<'a>(&'a self) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+        Box::pin(async move { self.eis.release_all().await })
+    }
 }
 
 impl WaylandPortalBackend {
+    async fn execute_timeline_impl(
+        &self,
+        events: &[crate::hands::TimelineEvent],
+        expected_cursor: Option<(f64, f64)>,
+        cancel: &CancellationToken,
+    ) -> Result<crate::hands::TimelineSummary, GuiBackendError> {
+        use crate::eis_input::{ActorTimelineEvent, ActorTimelineOp};
+        use crate::hands::{ClickButton, TimelineOp, TimelineSummary};
+
+        let (sw, sh) = self.screen_size;
+        let max_x = sw.saturating_sub(1) as f64;
+        let max_y = sh.saturating_sub(1) as f64;
+        let clamp_xy = |x: i32, y: i32| ((x as f64).clamp(0.0, max_x), (y as f64).clamp(0.0, max_y));
+        let btn_code = |b: ClickButton| match b {
+            ClickButton::Left => BTN_LEFT as u32,
+            ClickButton::Right => BTN_RIGHT as u32,
+            ClickButton::Middle => BTN_MIDDLE as u32,
+        };
+
+        const MAX_EXPANDED_TIMELINE_EVENTS: usize = 8_000;
+        let mut expanded: Vec<ActorTimelineEvent> = Vec::with_capacity(events.len());
+        let resolve_combo = |combo: &str| -> Result<Vec<u32>, GuiBackendError> {
+            let (mut codes, keycode) = self.resolve_combo_codes(combo)?;
+            codes.push(keycode);
+            Ok(codes)
+        };
+        let push_key = |out: &mut Vec<ActorTimelineEvent>, at: Duration, codes: &[u32], pressed: bool| {
+            let iter: Box<dyn Iterator<Item = &u32>> = if pressed {
+                Box::new(codes.iter())
+            } else {
+                Box::new(codes.iter().rev())
+            };
+            for &kc in iter {
+                out.push(ActorTimelineEvent {
+                    at,
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: kc,
+                        pressed,
+                    },
+                });
+            }
+        };
+        let push_button = |out: &mut Vec<ActorTimelineEvent>, at: Duration, x: i32, y: i32, button: ClickButton, pressed: bool| {
+            let (cx, cy) = clamp_xy(x, y);
+            out.push(ActorTimelineEvent {
+                at,
+                op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
+            });
+            out.push(ActorTimelineEvent {
+                at,
+                op: ActorTimelineOp::Button {
+                    evdev_code: btn_code(button),
+                    pressed,
+                },
+            });
+        };
+        for ev in events {
+            let at = Duration::from_millis(ev.at_ms);
+            match &ev.op {
+                TimelineOp::KeyDown { combo } => {
+                    push_key(&mut expanded, at, &resolve_combo(combo)?, true);
+                }
+                TimelineOp::KeyUp { combo } => {
+                    push_key(&mut expanded, at, &resolve_combo(combo)?, false);
+                }
+                TimelineOp::KeyTap { combo, hold_ms } => {
+                    let codes = resolve_combo(combo)?;
+                    let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
+                    push_key(&mut expanded, at, &codes, true);
+                    push_key(&mut expanded, up_at, &codes, false);
+                }
+                TimelineOp::PointerMove { x, y } => {
+                    let (cx, cy) = clamp_xy(*x, *y);
+                    expanded.push(ActorTimelineEvent {
+                        at,
+                        op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
+                    });
+                }
+                TimelineOp::PointerDown { x, y, button } => {
+                    push_button(&mut expanded, at, *x, *y, *button, true);
+                }
+                TimelineOp::PointerUp { x, y, button } => {
+                    push_button(&mut expanded, at, *x, *y, *button, false);
+                }
+                TimelineOp::PointerTap {
+                    x,
+                    y,
+                    button,
+                    hold_ms,
+                } => {
+                    let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
+                    push_button(&mut expanded, at, *x, *y, *button, true);
+                    expanded.push(ActorTimelineEvent {
+                        at: up_at,
+                        op: ActorTimelineOp::Button {
+                            evdev_code: btn_code(*button),
+                            pressed: false,
+                        },
+                    });
+                }
+            }
+            if expanded.len() > MAX_EXPANDED_TIMELINE_EVENTS {
+                return Err(GuiBackendError::Input(format!(
+                    "expanded timeline exceeds {MAX_EXPANDED_TIMELINE_EVENTS} events"
+                )));
+            }
+        }
+        expanded.sort_by_key(|e| e.at);
+
+        let initial_expected = expected_cursor.or_else(|| self.cursor_pos());
+        let shared_inject = Arc::clone(&self.shared);
+        let shared_read = Arc::clone(&self.shared);
+        let cursor_guard = TimelineCursorGuard {
+            idle_gap_threshold: Duration::from_millis(DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS),
+            poll_interval: Duration::from_millis(DEFAULT_HANDS_SETTLE_POLL_MS),
+            tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
+            expected_cursor: initial_expected,
+            on_inject: Box::new(move || {
+                let mut st = shared_inject.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_injected_at = Some(Instant::now());
+            }),
+            read_cursor: Box::new(move || {
+                let st = shared_read.lock().unwrap_or_else(|e| e.into_inner());
+                let sample = st.latest_cursor?;
+                if cursor_sample_is_fresh(sample.at, st.last_injected_at) {
+                    Some(sample.pos)
+                } else {
+                    None
+                }
+            }),
+        };
+
+        let started = Instant::now();
+        let summary = self
+            .eis
+            .play_timeline(expanded, cancel.clone(), Some(cursor_guard))
+            .await?;
+        if summary.last_pointer_pos.is_some() && !summary.user_moved_mouse {
+            self.mark_injected();
+        }
+        Ok(TimelineSummary {
+            events_played: summary.events_played,
+            duration_ms: started.elapsed().as_millis() as u64,
+            max_late_ms: summary.max_late_ms,
+            last_pointer_pos: summary.last_pointer_pos,
+            aborted: summary.aborted,
+            user_moved_mouse: summary.user_moved_mouse,
+        })
+    }
+
+    fn resolve_combo_codes(&self, combo: &str) -> Result<(Vec<u32>, u32), GuiBackendError> {
+        let (mod_syms, key_sym, raw_char) = parse_key_combo(combo)?;
+        let mut mod_codes = Vec::with_capacity(mod_syms.len());
+        for sym in &mod_syms {
+            let code = resolve_modifier_keycode(*sym, &self.eis).ok_or_else(|| {
+                GuiBackendError::Input(format!(
+                    "modifier keysym {sym:#x} not found in active XKB keymap for combo '{combo}'"
+                ))
+            })?;
+            if !mod_codes.contains(&code) {
+                mod_codes.push(code);
+            }
+        }
+        let chord = if is_standard_modifier_keysym(key_sym) {
+            let evdev_keycode = resolve_modifier_keycode(key_sym, &self.eis).ok_or_else(|| {
+                GuiBackendError::Input(format!(
+                    "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
+                ))
+            })?;
+            crate::keymap::KeyChord {
+                evdev_keycode,
+                mods: Vec::new(),
+                is_dead: false,
+            }
+        } else {
+            self.eis
+                .lookup_combo_key(key_sym, raw_char, !mod_syms.is_empty())
+                .ok_or_else(|| {
+                    GuiBackendError::Input(format!(
+                        "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
+                    ))
+                })?
+        };
+        for &m in &chord.mods {
+            if !mod_codes.contains(&m) {
+                mod_codes.push(m);
+            }
+        }
+        mod_codes.retain(|&m| m != chord.evdev_keycode);
+        Ok((mod_codes, chord.evdev_keycode))
+    }
+
     async fn execute_type_chunk_impl(
         &self,
         chunk: &str,
@@ -504,8 +723,9 @@ impl WaylandPortalBackend {
         let normalized = normalize_crlf(chunk);
         type_chars_with_cancel(&normalized, cancel, |ch| async move {
             let Some(chord) = self.eis.lookup_char(ch) else {
-                tracing::debug!(?ch, "skipping unmappable character in active XKB keymap");
-                return Ok(());
+                return Err(GuiBackendError::Input(format!(
+                    "character {ch:?} cannot be typed with the active keyboard layout"
+                )));
             };
             send_key_chord(
                 cancel,
@@ -590,57 +810,17 @@ impl WaylandPortalBackend {
                     .await
                 }
                 ResolvedAction::Key { combo } => {
-                    let (mod_syms, key_sym, raw_char) = parse_key_combo(combo)?;
-                    let mut mod_codes = Vec::with_capacity(mod_syms.len());
-                    for sym in &mod_syms {
-                        let code = resolve_modifier_keycode(*sym, &self.eis).ok_or_else(|| {
-                            GuiBackendError::Input(format!(
-                                "modifier keysym {sym:#x} not found in active XKB keymap for combo '{combo}'"
-                            ))
-                        })?;
-                        if !mod_codes.contains(&code) {
-                            mod_codes.push(code);
-                        }
-                    }
-                    let chord = if is_standard_modifier_keysym(key_sym) {
-                        let evdev_keycode =
-                            resolve_modifier_keycode(key_sym, &self.eis).ok_or_else(|| {
-                                GuiBackendError::Input(format!(
-                                    "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
-                                ))
-                            })?;
-                        crate::keymap::KeyChord {
-                            evdev_keycode,
-                            mods: Vec::new(),
-                            is_dead: false,
-                        }
-                    } else {
-                        self.eis
-                            .lookup_combo_key(key_sym, raw_char, !mod_syms.is_empty())
-                            .ok_or_else(|| {
-                                GuiBackendError::Input(format!(
-                                    "key '{combo}' (keysym {key_sym:#x}) not found in active XKB keymap"
-                                ))
-                            })?
-                    };
-                    for &m in &chord.mods {
-                        if !mod_codes.contains(&m) {
-                            mod_codes.push(m);
-                        }
-                    }
-                    // Prevent unbalanced duplicate press/release when a combo names the same
-                    // physical key as both modifier and main key (e.g. `shift+shift`).
-                    mod_codes.retain(|&m| m != chord.evdev_keycode);
+                    let (mod_codes, evdev_keycode) = self.resolve_combo_codes(combo)?;
                     tracing::debug!(
                         combo = %combo,
                         ?mod_codes,
-                        keycode = chord.evdev_keycode,
+                        keycode = evdev_keycode,
                         "sending EIS key combo"
                     );
                     send_key_events_with_cancel(
                         cancel,
                         &mod_codes,
-                        chord.evdev_keycode,
+                        evdev_keycode,
                         KEY_HOLD_DELAY,
                         KEY_INTER_GAP_DELAY,
                         |kc, state| self.send_evdev_key(kc, state),
@@ -1274,7 +1454,7 @@ fn run_pipewire_loop(
 
     let stream = StreamBox::new(
         &core,
-        "avalanche-gui-worker",
+        "guild-gui-stream",
         properties! {
             *pipewire::keys::MEDIA_TYPE => "Video",
             *pipewire::keys::MEDIA_CATEGORY => "Capture",
@@ -1736,7 +1916,7 @@ mod tests {
     #[test]
     fn persist_restore_token_writes_atomically_and_roundtrips() {
         let dir = std::env::temp_dir().join(format!(
-            "avalanche-gui-token-test-{}-{}",
+            "guild-gui-token-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

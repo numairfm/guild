@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::BoxFuture;
-use crate::coords::{CoordTarget, resolve_point};
+use crate::coords::{CoordTarget, encoded_size_for_screen, resolve_point};
 use crate::diff::{
     FrameDiffConfig, RawFrame, crop_frame, encode_crop_frame, encode_frame, frame_diff_ratio,
     frames_changed,
@@ -24,6 +24,9 @@ pub const DEFAULT_HANDS_TYPE_SETTLE_MS: u64 = 200;
 pub const DEFAULT_HANDS_TYPE_FOCUS_DELAY_MS: u64 = 120;
 pub const DEFAULT_HANDS_SETTLE_POLL_MS: u64 = 25;
 pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 12.0;
+pub const DEFAULT_STILL_CURSOR_WAIT_MS: u64 = 2_000;
+pub const DEFAULT_STILL_CURSOR_TOLERANCE_PX: f64 = 4.0;
+pub const DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,12 +66,40 @@ pub enum ResolvedAction {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GuiBackendError {
     #[error("capture error: {0}")]
     Capture(String),
     #[error("input error: {0}")]
     Input(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineOp {
+    KeyDown { combo: String },
+    KeyUp { combo: String },
+    KeyTap { combo: String, hold_ms: u64 },
+    PointerDown { x: i32, y: i32, button: ClickButton },
+    PointerMove { x: i32, y: i32 },
+    PointerUp { x: i32, y: i32, button: ClickButton },
+    PointerTap { x: i32, y: i32, button: ClickButton, hold_ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineEvent {
+    pub at_ms: u64,
+    pub op: TimelineOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineSummary {
+    pub events_played: usize,
+    pub duration_ms: u64,
+    pub max_late_ms: f64,
+    pub last_pointer_pos: Option<(f64, f64)>,
+    pub aborted: bool,
+    #[serde(default)]
+    pub user_moved_mouse: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +128,30 @@ pub trait GuiBackend: Send + Sync {
     }
     fn cursor_pos(&self) -> Option<(f64, f64)> {
         None
+    }
+    fn execute_timeline<'a>(
+        &'a self,
+        _events: &'a [TimelineEvent],
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<TimelineSummary, GuiBackendError>> {
+        Box::pin(async move {
+            Err(GuiBackendError::Input(
+                "timeline playback is not supported on this backend".into(),
+            ))
+        })
+    }
+    fn execute_timeline_with_expected<'a>(
+        &'a self,
+        events: &'a [TimelineEvent],
+        _expected_cursor: Option<(f64, f64)>,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<TimelineSummary, GuiBackendError>> {
+        self.execute_timeline(events, cancel)
+    }
+    fn release_all_inputs<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -269,16 +324,10 @@ impl GuiActionOutcome {
 }
 
 fn encoded_dims_for(screen_size: (u32, u32), max_width_px: u32) -> (u32, u32) {
-    let (w, h) = screen_size;
-    if max_width_px > 0 && w > max_width_px && w > 0 {
-        let scale = max_width_px as f64 / w as f64;
-        (max_width_px, ((h as f64 * scale).round() as u32).max(1))
-    } else {
-        (w, h)
-    }
+    encoded_size_for_screen(screen_size, max_width_px)
 }
 
-fn check_manual_mouse_move(
+pub(crate) fn check_manual_mouse_move(
     expected_cursor: Option<(f64, f64)>,
     backend: &dyn GuiBackend,
     tolerance_px: f64,
@@ -298,7 +347,7 @@ fn cancel_outcome() -> GuiActionOutcome {
     GuiActionOutcome::aborted_by_user(HandsAbortReason::Cancelled)
 }
 
-async fn watch_cursor_abort(
+pub(crate) async fn watch_cursor_abort(
     cancel: &CancellationToken,
     backend: &dyn GuiBackend,
     expected_cursor: Option<(f64, f64)>,
@@ -590,6 +639,59 @@ pub fn encode_screenshot_outcome(
     })
 }
 
+fn encode_crop_raw(
+    frame: &RawFrame,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    cfg: &HandsConfig,
+) -> Result<(crate::diff::EncodedFrame, CropRegion), String> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err("crop x, y, width, and height must be finite numbers".to_owned());
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err("crop width and height must be > 0".to_owned());
+    }
+    let full_encoded_size = encoded_dims_for((frame.width, frame.height), cfg.max_width_px);
+    let (nx1, ny1) = scale_image_px(x, y, full_encoded_size, (frame.width, frame.height))?;
+    let (nx2, ny2) = scale_image_px(
+        x + width,
+        y + height,
+        full_encoded_size,
+        (frame.width, frame.height),
+    )?;
+    let (cropped, ctx) = crop_frame(
+        frame,
+        nx1 as u32,
+        ny1 as u32,
+        (nx2.saturating_add(1)) as u32,
+        (ny2.saturating_add(1)) as u32,
+        MIN_CROP_PX,
+    )
+    .map_err(|err| err.to_string())?;
+    let enc = encode_crop_frame(
+        &cropped,
+        cfg.max_width_px,
+        cfg.jpeg_quality,
+        MAX_CROP_UPSCALE,
+    )
+    .map_err(|err| err.to_string())?;
+    let sx = full_encoded_size.0 as f64 / frame.width.max(1) as f64;
+    let sy = full_encoded_size.1 as f64 / frame.height.max(1) as f64;
+    Ok((
+        enc,
+        CropRegion {
+            origin_x: (ctx.origin_x as f64 * sx).round() as u32,
+            origin_y: (ctx.origin_y as f64 * sy).round() as u32,
+            width: (ctx.crop_width as f64 * sx).round().max(1.0) as u32,
+            height: (ctx.crop_height as f64 * sy).round().max(1.0) as u32,
+            full_width: full_encoded_size.0,
+            full_height: full_encoded_size.1,
+        },
+    ))
+}
+
 /// Encodes a standalone read-only crop close-up without mutating any session or cursor state.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_crop_outcome(
@@ -602,48 +704,10 @@ pub fn encode_crop_outcome(
     cfg: &HandsConfig,
     elapsed_ms: u64,
 ) -> GuiActionOutcome {
-    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
-        return GuiActionOutcome::failed("crop x, y, width, and height must be finite numbers", false);
-    }
-    if width <= 0.0 || height <= 0.0 {
-        return GuiActionOutcome::failed("crop width and height must be > 0", false);
-    }
-    let full_encoded_size = encoded_dims_for((frame.width, frame.height), cfg.max_width_px);
-    let (nx1, ny1) = match scale_image_px(x, y, full_encoded_size, (frame.width, frame.height)) {
-        Ok(p) => p,
+    let (enc, region) = match encode_crop_raw(frame, x, y, width, height, cfg) {
+        Ok(res) => res,
         Err(msg) => return GuiActionOutcome::failed(msg, false),
     };
-    let (nx2, ny2) = match scale_image_px(
-        x + width,
-        y + height,
-        full_encoded_size,
-        (frame.width, frame.height),
-    ) {
-        Ok(p) => p,
-        Err(msg) => return GuiActionOutcome::failed(msg, false),
-    };
-    let (cropped, ctx) = match crop_frame(
-        frame,
-        nx1 as u32,
-        ny1 as u32,
-        (nx2.saturating_add(1)) as u32,
-        (ny2.saturating_add(1)) as u32,
-        MIN_CROP_PX,
-    ) {
-        Ok(c) => c,
-        Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
-    };
-    let enc = match encode_crop_frame(
-        &cropped,
-        cfg.max_width_px,
-        cfg.jpeg_quality,
-        MAX_CROP_UPSCALE,
-    ) {
-        Ok(e) => e,
-        Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
-    };
-    let sx = full_encoded_size.0 as f64 / frame.width.max(1) as f64;
-    let sy = full_encoded_size.1 as f64 / frame.height.max(1) as f64;
     GuiActionOutcome::Ok(GuiActionResult {
         frame_id: frame.frame_id,
         width: enc.width,
@@ -655,14 +719,7 @@ pub fn encode_crop_outcome(
         elapsed_ms,
         image_base64: STANDARD.encode(&enc.jpeg_bytes),
         mime_type: "image/jpeg".to_owned(),
-        crop_region: Some(CropRegion {
-            origin_x: (ctx.origin_x as f64 * sx).round() as u32,
-            origin_y: (ctx.origin_y as f64 * sy).round() as u32,
-            width: (ctx.crop_width as f64 * sx).round().max(1.0) as u32,
-            height: (ctx.crop_height as f64 * sy).round().max(1.0) as u32,
-            full_width: full_encoded_size.0,
-            full_height: full_encoded_size.1,
-        }),
+        crop_region: Some(region),
     })
 }
 
@@ -703,16 +760,18 @@ pub async fn execute_gui_action_with_capture(
         return cancel_outcome();
     }
 
-    if state.expected_cursor.is_none() {
-        state.expected_cursor = backend.cursor_pos();
-    }
-    if let Some(reason) =
-        check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
-    {
-        state.expected_cursor = None;
-        return GuiActionOutcome::aborted_by_user(reason);
-    }
     let is_read_only = matches!(action, HandsAction::Screenshot | HandsAction::Crop { .. });
+    if !is_read_only {
+        if state.expected_cursor.is_none() {
+            state.expected_cursor = backend.cursor_pos();
+        }
+        if let Some(reason) =
+            check_manual_mouse_move(state.expected_cursor, backend, cfg.mouse_abort_tolerance_px)
+        {
+            state.expected_cursor = None;
+            return GuiActionOutcome::aborted_by_user(reason);
+        }
+    }
 
     let crop_request = match &action {
         HandsAction::Crop {
@@ -874,7 +933,11 @@ pub async fn execute_gui_action_with_capture(
         });
     }
 
-    let settle_expected_cursor = state.expected_cursor;
+    let settle_expected_cursor = if is_read_only {
+        None
+    } else {
+        state.expected_cursor
+    };
     let frame = match capture_after_settle(
         cancel,
         backend,
@@ -907,51 +970,10 @@ pub async fn execute_gui_action_with_capture(
     };
 
     let (encoded, crop_region) = if let Some((x, y, w, h)) = crop_request {
-        let full_encoded_size = encoded_dims_for((frame.width, frame.height), cfg.max_width_px);
-        let (nx1, ny1) = match scale_image_px(x, y, full_encoded_size, (frame.width, frame.height)) {
-            Ok(p) => p,
+        match encode_crop_raw(&frame, x, y, w, h, cfg) {
+            Ok((enc, region)) => (enc, Some(region)),
             Err(msg) => return GuiActionOutcome::failed(msg, false),
-        };
-        let (nx2, ny2) = match scale_image_px(
-            x + w,
-            y + h,
-            full_encoded_size,
-            (frame.width, frame.height),
-        ) {
-            Ok(p) => p,
-            Err(msg) => return GuiActionOutcome::failed(msg, false),
-        };
-        let (cropped, ctx) = match crop_frame(
-            &frame,
-            nx1 as u32,
-            ny1 as u32,
-            (nx2.saturating_add(1)) as u32,
-            (ny2.saturating_add(1)) as u32,
-            MIN_CROP_PX,
-        ) {
-            Ok(c) => c,
-            Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
-        };
-        let enc = match encode_crop_frame(
-            &cropped,
-            cfg.max_width_px,
-            cfg.jpeg_quality,
-            MAX_CROP_UPSCALE,
-        ) {
-            Ok(e) => e,
-            Err(err) => return GuiActionOutcome::failed(err.to_string(), false),
-        };
-        let sx = full_encoded_size.0 as f64 / frame.width.max(1) as f64;
-        let sy = full_encoded_size.1 as f64 / frame.height.max(1) as f64;
-        let region = CropRegion {
-            origin_x: (ctx.origin_x as f64 * sx).round() as u32,
-            origin_y: (ctx.origin_y as f64 * sy).round() as u32,
-            width: (ctx.crop_width as f64 * sx).round().max(1.0) as u32,
-            height: (ctx.crop_height as f64 * sy).round().max(1.0) as u32,
-            full_width: full_encoded_size.0,
-            full_height: full_encoded_size.1,
-        };
-        (enc, Some(region))
+        }
     } else {
         let enc = match encode_frame(&frame, cfg.max_width_px, cfg.jpeg_quality) {
             Ok(enc) => enc,
@@ -962,7 +984,7 @@ pub async fn execute_gui_action_with_capture(
     let image_base64 = STANDARD.encode(&encoded.jpeg_bytes);
     let frame_id = frame.frame_id;
     state.last_frame = Some(frame);
-    if state.expected_cursor.is_none() {
+    if !is_read_only && state.expected_cursor.is_none() {
         state.expected_cursor = backend.cursor_pos();
     }
 
@@ -1477,8 +1499,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screenshot_seeds_expected_cursor_and_default_tolerance_is_12px() {
+    async fn read_only_screenshot_and_crop_ignore_cursor_drift_and_keep_expected_cursor() {
         assert_eq!(DEFAULT_MOUSE_ABORT_TOLERANCE_PX, 12.0);
+        assert_eq!(DEFAULT_STILL_CURSOR_WAIT_MS, 2_000);
+        assert_eq!(DEFAULT_STILL_CURSOR_TOLERANCE_PX, 4.0);
+        assert_eq!(DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS, 120);
         let cancel = CancellationToken::new();
         let f1 = RawFrame::solid_rgba(64, 36, [10, 20, 30, 255]);
         let backend = MockGuiHandsBackend::new((64, 36), vec![f1]);
@@ -1488,18 +1513,45 @@ mod tests {
 
         let out = execute_gui_action(&cancel, &backend, &mut state, HandsAction::Screenshot, &cfg).await;
         assert!(matches!(out, GuiActionOutcome::Ok(_)));
-        assert_eq!(state.expected_cursor, Some((100.0, 200.0)));
+        assert_eq!(state.expected_cursor, None);
 
-        // Small 8px bump stays within 12px tolerance.
-        backend.set_cursor((108.0, 200.0));
-        let bump = execute_gui_action(&cancel, &backend, &mut state, HandsAction::Screenshot, &cfg).await;
-        assert!(matches!(bump, GuiActionOutcome::Ok(_)));
+        state.expected_cursor = Some((500.0, 500.0));
+        backend.set_cursor((10.0, 10.0));
+        let shot = execute_gui_action(&cancel, &backend, &mut state, HandsAction::Screenshot, &cfg).await;
+        assert!(matches!(shot, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((500.0, 500.0)));
 
-        // 15px move exceeds 12px tolerance and aborts even on read-only screenshot.
-        backend.set_cursor((115.0, 200.0));
-        let moved = execute_gui_action(&cancel, &backend, &mut state, HandsAction::Screenshot, &cfg).await;
+        let crop = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Crop {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            &cfg,
+        )
+        .await;
+        assert!(matches!(crop, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((500.0, 500.0)));
+
+        let click = execute_gui_action(
+            &cancel,
+            &backend,
+            &mut state,
+            HandsAction::Click {
+                x: 10.0,
+                y: 10.0,
+                button: ClickButton::Left,
+                count: 1,
+            },
+            &cfg,
+        )
+        .await;
         assert!(matches!(
-            moved,
+            click,
             GuiActionOutcome::AbortedByUser {
                 reason: HandsAbortReason::ManualMouseMove,
                 ..
@@ -1818,16 +1870,9 @@ mod tests {
             &test_cfg(),
         )
         .await;
-        assert!(matches!(
-            ro_shot,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::ManualMouseMove,
-                ..
-            }
-        ));
-        assert_eq!(state.expected_cursor, None);
+        assert!(matches!(ro_shot, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((900.0, 500.0)));
 
-        state.expected_cursor = Some((900.0, 500.0));
         let ro_crop = execute_gui_action(
             &cancel,
             &backend,
@@ -1841,14 +1886,8 @@ mod tests {
             &test_cfg(),
         )
         .await;
-        assert!(matches!(
-            ro_crop,
-            GuiActionOutcome::AbortedByUser {
-                reason: HandsAbortReason::ManualMouseMove,
-                ..
-            }
-        ));
-        assert_eq!(state.expected_cursor, None);
+        assert!(matches!(ro_crop, GuiActionOutcome::Ok(_)));
+        assert_eq!(state.expected_cursor, Some((900.0, 500.0)));
     }
 
     #[tokio::test]
