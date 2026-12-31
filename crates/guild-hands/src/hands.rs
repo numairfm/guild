@@ -27,6 +27,73 @@ pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 12.0;
 pub const DEFAULT_STILL_CURSOR_WAIT_MS: u64 = 2_000;
 pub const DEFAULT_STILL_CURSOR_TOLERANCE_PX: f64 = 4.0;
 pub const DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS: u64 = 120;
+/// Fallback frame interval (~60 Hz) when a display backend does not report refresh rate.
+pub(crate) const DEFAULT_MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Fraction of the shorter screen edge used as one held-pointer step so motion
+/// scales consistently across 720p, 1080p, 1440p, and 4K displays.
+const MOTION_STEP_SCREEN_FRACTION: f64 = 0.006;
+const MIN_MOTION_STEP_PX: f64 = 4.0;
+/// Fraction of the shorter screen edge used for manual cursor-drift detection.
+const ABORT_TOLERANCE_SCREEN_FRACTION: f64 = 0.011;
+/// Maximum interpolated samples emitted per drag so long drags stay responsive.
+pub(crate) const MAX_DRAG_INTERPOLATED_STEPS: usize = 48;
+/// Prefix used when a backend aborts a pointer-moving action due to user cursor movement.
+pub(crate) const MANUAL_MOUSE_MOVE_ERR_PREFIX: &str = "manual mouse move detected: ";
+
+/// Display-independent held-pointer motion parameters shared across drag and timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MotionProfile {
+    pub step_px: f64,
+    pub frame_interval: Duration,
+    pub max_drag_steps: usize,
+}
+
+impl MotionProfile {
+    pub(crate) fn for_screen(screen_size: (u32, u32), refresh_hz: Option<f64>) -> Self {
+        let min_dim = screen_size.0.min(screen_size.1) as f64;
+        let step_px = (min_dim * MOTION_STEP_SCREEN_FRACTION).max(MIN_MOTION_STEP_PX);
+        let frame_interval = match refresh_hz {
+            Some(hz) if hz.is_finite() && hz > 0.0 => {
+                Duration::from_secs_f64((1.0 / hz).clamp(1.0 / 240.0, 1.0 / 30.0))
+            }
+            _ => DEFAULT_MOTION_FRAME_INTERVAL,
+        };
+        Self {
+            step_px,
+            frame_interval,
+            max_drag_steps: MAX_DRAG_INTERPOLATED_STEPS,
+        }
+    }
+
+    /// Generates linear pointer samples along a held-button move, excluding `start`
+    /// and always ending exactly at `end`.
+    pub(crate) fn interpolate_segment(
+        self,
+        start: (f64, f64),
+        end: (f64, f64),
+        max_steps: usize,
+    ) -> Vec<(f64, f64)> {
+        let dx = end.0 - start.0;
+        let dy = end.1 - start.1;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if !dist.is_finite() || self.step_px <= 0.0 || max_steps <= 1 || dist <= self.step_px {
+            return vec![end];
+        }
+        let steps = (dist / self.step_px).ceil().min(max_steps as f64) as usize;
+        let mut out = Vec::with_capacity(steps);
+        for i in 1..steps {
+            let t = i as f64 / steps as f64;
+            out.push((start.0 + dx * t, start.1 + dy * t));
+        }
+        out.push(end);
+        out
+    }
+}
+
+pub(crate) fn cursor_abort_tolerance_for_screen(screen_size: (u32, u32)) -> f64 {
+    let min_dim = screen_size.0.min(screen_size.1) as f64;
+    (min_dim * ABORT_TOLERANCE_SCREEN_FRACTION).max(DEFAULT_MOUSE_ABORT_TOLERANCE_PX)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -350,17 +417,17 @@ fn cancel_outcome() -> GuiActionOutcome {
 pub(crate) async fn watch_cursor_abort(
     cancel: &CancellationToken,
     backend: &dyn GuiBackend,
-    expected_cursor: Option<(f64, f64)>,
+    mut expected_cursor: Option<(f64, f64)>,
     poll_interval: Duration,
     tolerance_px: f64,
 ) -> Option<HandsAbortReason> {
-    if expected_cursor.is_none() {
-        cancel.cancelled().await;
-        return None;
-    }
     let poll = poll_interval.max(Duration::from_millis(10));
     loop {
-        if let Some(reason) = check_manual_mouse_move(expected_cursor, backend, tolerance_px) {
+        if expected_cursor.is_none() {
+            expected_cursor = backend.cursor_pos();
+        } else if let Some(reason) =
+            check_manual_mouse_move(expected_cursor, backend, tolerance_px)
+        {
             return Some(reason);
         }
         tokio::select! {
@@ -380,6 +447,68 @@ fn scale_image_px(
     resolve_point(x, y, encoded_size, screen_size, CoordTarget::FullScreen)
         .map(|p| (p.x, p.y))
         .map_err(|err| err.to_string())
+}
+
+async fn run_with_cursor_abort<F>(
+    cancel: &CancellationToken,
+    backend: &dyn GuiBackend,
+    expected_cursor: Option<(f64, f64)>,
+    cfg: &HandsConfig,
+    make_fut: impl FnOnce(CancellationToken) -> F,
+) -> (Result<(), GuiBackendError>, Option<HandsAbortReason>)
+where
+    F: std::future::Future<Output = Result<(), GuiBackendError>>,
+{
+    let child_cancel = cancel.child_token();
+    let poll = Duration::from_millis(cfg.settle_poll_ms);
+    let mut fut = std::pin::pin!(make_fut(child_cancel.clone()));
+    tokio::select! {
+        biased;
+        res = &mut fut => (res, None),
+        maybe_reason = watch_cursor_abort(
+            cancel,
+            backend,
+            expected_cursor,
+            poll,
+            cfg.mouse_abort_tolerance_px,
+        ) => {
+            child_cancel.cancel();
+            let res = fut.await;
+            (res, maybe_reason)
+        }
+    }
+}
+
+fn finish_step_result(
+    cancel: &CancellationToken,
+    state: &mut HandsSessionState,
+    res: Result<(), GuiBackendError>,
+    moved_reason: Option<HandsAbortReason>,
+) -> Option<GuiActionOutcome> {
+    if let Some(reason) = moved_reason {
+        state.expected_cursor = None;
+        return Some(GuiActionOutcome::aborted_by_user(reason));
+    }
+    if let Err(err) = res {
+        state.expected_cursor = None;
+        if let GuiBackendError::Input(msg) = &err
+            && msg.starts_with(MANUAL_MOUSE_MOVE_ERR_PREFIX)
+        {
+            return Some(GuiActionOutcome::aborted_by_user(
+                HandsAbortReason::ManualMouseMove,
+            ));
+        }
+        return Some(if cancel.is_cancelled() {
+            cancel_outcome()
+        } else {
+            GuiActionOutcome::failed(err.to_string(), false)
+        });
+    }
+    if cancel.is_cancelled() {
+        state.expected_cursor = None;
+        return Some(cancel_outcome());
+    }
+    None
 }
 
 async fn capture_after_settle(
@@ -848,62 +977,68 @@ pub async fn execute_gui_action_with_capture(
                 }
             }
             PreparedStep::Type(text) => {
-                let child_cancel = cancel.child_token();
-                let poll = Duration::from_millis(cfg.settle_poll_ms);
-                let expected = state.expected_cursor;
-                let tolerance = cfg.mouse_abort_tolerance_px;
-                let mut type_fut = std::pin::pin!(backend.execute_type_chunk(&text, &child_cancel));
-                let mut moved_reason: Option<HandsAbortReason> = None;
-                let type_res = tokio::select! {
-                    biased;
-                    res = &mut type_fut => res,
-                    maybe_reason = watch_cursor_abort(
-                        cancel,
-                        backend,
-                        expected,
-                        poll,
-                        tolerance,
-                    ) => {
-                        moved_reason = maybe_reason;
-                        child_cancel.cancel();
-                        type_fut.await
-                    }
-                };
-                if let Some(reason) = moved_reason {
-                    state.expected_cursor = None;
-                    return GuiActionOutcome::aborted_by_user(reason);
-                }
-                if let Err(err) = type_res {
-                    state.expected_cursor = None;
-                    return if cancel.is_cancelled() {
-                        cancel_outcome()
-                    } else {
-                        GuiActionOutcome::failed(err.to_string(), false)
-                    };
-                }
-                if cancel.is_cancelled() {
-                    state.expected_cursor = None;
-                    return cancel_outcome();
+                let (type_res, moved_reason) = run_with_cursor_abort(
+                    cancel,
+                    backend,
+                    state.expected_cursor,
+                    cfg,
+                    |child_cancel| async move {
+                        backend.execute_type_chunk(&text, &child_cancel).await
+                    },
+                )
+                .await;
+                if let Some(out) = finish_step_result(cancel, state, type_res, moved_reason) {
+                    return out;
                 }
             }
             PreparedStep::Action {
                 resolved,
                 next_cursor,
             } => {
-                if let Err(err) = backend.execute_action_cancelable(&resolved, cancel).await {
-                    state.expected_cursor = None;
-                    return if cancel.is_cancelled() {
-                        cancel_outcome()
-                    } else {
-                        GuiActionOutcome::failed(err.to_string(), false)
-                    };
-                }
-                if cancel.is_cancelled() {
-                    state.expected_cursor = None;
-                    return cancel_outcome();
+                let moves_pointer = matches!(
+                    resolved,
+                    ResolvedAction::Click { .. }
+                        | ResolvedAction::Move { .. }
+                        | ResolvedAction::Drag { .. }
+                        | ResolvedAction::Scroll { x: Some(_), .. }
+                        | ResolvedAction::Scroll { y: Some(_), .. }
+                );
+                let (action_res, moved_reason) = if !is_read_only && !moves_pointer {
+                    run_with_cursor_abort(
+                        cancel,
+                        backend,
+                        state.expected_cursor,
+                        cfg,
+                        |child_cancel| async move {
+                            backend
+                                .execute_action_cancelable(&resolved, &child_cancel)
+                                .await
+                        },
+                    )
+                    .await
+                } else {
+                    (
+                        backend.execute_action_cancelable(&resolved, cancel).await,
+                        None,
+                    )
+                };
+                if let Some(out) = finish_step_result(cancel, state, action_res, moved_reason) {
+                    return out;
                 }
                 if let Some(cursor) = next_cursor {
                     state.expected_cursor = Some(cursor);
+                }
+                if !is_read_only
+                    && moves_pointer
+                    && !capture_screenshot
+                    && let Some(reason) = check_manual_mouse_move(
+                        state.expected_cursor,
+                        backend,
+                        cfg.mouse_abort_tolerance_px,
+                    )
+                {
+                    state.expected_cursor = None;
+                    return GuiActionOutcome::aborted_by_user(reason);
                 }
             }
         }
@@ -2172,5 +2307,262 @@ mod tests {
             *events.lock().unwrap(),
             vec!["action_press", "action_release", "type_press", "type_release"]
         );
+    }
+
+    #[tokio::test]
+    async fn watch_cursor_abort_seeds_from_none_and_detects_subsequent_drift() {
+        let cursor = Arc::new(Mutex::new(None::<(f64, f64)>));
+        let backend = {
+            struct CursorOnlyBackend(Arc<Mutex<Option<(f64, f64)>>>);
+            impl GuiBackend for CursorOnlyBackend {
+                fn screen_size(&self) -> (u32, u32) {
+                    (100, 100)
+                }
+                fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+                    Box::pin(async move { Err(GuiBackendError::Capture("unused".into())) })
+                }
+                fn execute<'a>(&'a self, _op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                    Box::pin(async move { Ok(()) })
+                }
+                fn cursor_pos(&self) -> Option<(f64, f64)> {
+                    *self.0.lock().unwrap()
+                }
+            }
+            CursorOnlyBackend(Arc::clone(&cursor))
+        };
+        let cancel = CancellationToken::new();
+        let cursor_bg = Arc::clone(&cursor);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            *cursor_bg.lock().unwrap() = Some((100.0, 100.0));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            *cursor_bg.lock().unwrap() = Some((150.0, 100.0));
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(300),
+            watch_cursor_abort(&cancel, &backend, None, Duration::from_millis(10), 12.0),
+        )
+        .await
+        .expect("watch_cursor_abort must seed from None instead of blocking until cancel");
+        assert_eq!(res, Some(HandsAbortReason::ManualMouseMove));
+    }
+
+    #[tokio::test]
+    async fn drag_scroll_and_key_abort_mid_action_with_see_false_and_wait_for_release() {
+        struct SlowActionBackend {
+            cursor: Arc<Mutex<Option<(f64, f64)>>>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+            frame: RawFrame,
+        }
+        impl GuiBackend for SlowActionBackend {
+            fn screen_size(&self) -> (u32, u32) {
+                (64, 36)
+            }
+            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+                let frame = self.frame.clone();
+                Box::pin(async move { Ok(frame) })
+            }
+            fn execute<'a>(&'a self, _op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn execute_action_cancelable<'a>(
+                &'a self,
+                _action: &'a ResolvedAction,
+                cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                let events = Arc::clone(&self.events);
+                Box::pin(async move {
+                    events.lock().unwrap().push("start");
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            events.lock().unwrap().push("released");
+                            Err(GuiBackendError::Input("cancelled".into()))
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            events.lock().unwrap().push("finished");
+                            Ok(())
+                        }
+                    }
+                })
+            }
+            fn cursor_pos(&self) -> Option<(f64, f64)> {
+                *self.cursor.lock().unwrap()
+            }
+        }
+
+        for (action, expect_mid_abort_events) in [
+            (
+                HandsAction::Drag {
+                    x1: 1.0,
+                    y1: 1.0,
+                    x2: 20.0,
+                    y2: 20.0,
+                },
+                vec!["start", "finished"],
+            ),
+            (
+                HandsAction::Scroll {
+                    x: 10.0,
+                    y: 10.0,
+                    dx: 0,
+                    dy: 5,
+                },
+                vec!["start", "finished"],
+            ),
+            (
+                HandsAction::Key {
+                    combo: "ctrl+a".into(),
+                },
+                vec!["start", "released"],
+            ),
+        ] {
+            let cursor = Arc::new(Mutex::new(Some((10.0, 10.0))));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let backend = SlowActionBackend {
+                cursor: Arc::clone(&cursor),
+                events: Arc::clone(&events),
+                frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
+            };
+            let mut state = HandsSessionState {
+                expected_cursor: Some((10.0, 10.0)),
+                ..HandsSessionState::default()
+            };
+            let cursor_bg = Arc::clone(&cursor);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                *cursor_bg.lock().unwrap() = Some((60.0, 10.0));
+            });
+
+            let out = execute_gui_action_with_capture(
+                &CancellationToken::new(),
+                &backend,
+                &mut state,
+                action.clone(),
+                &test_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                matches!(
+                    out,
+                    GuiActionOutcome::AbortedByUser {
+                        reason: HandsAbortReason::ManualMouseMove,
+                        ..
+                    }
+                ),
+                "expected ManualMouseMove abort for {action:?}, got {out:?}"
+            );
+            assert_eq!(state.expected_cursor, None);
+            assert_eq!(*events.lock().unwrap(), expect_mid_abort_events);
+        }
+
+        struct MovingPointerBackend {
+            cursor: Arc<Mutex<Option<(f64, f64)>>>,
+            frame: RawFrame,
+        }
+        impl GuiBackend for MovingPointerBackend {
+            fn screen_size(&self) -> (u32, u32) {
+                (100, 100)
+            }
+            fn capture_frame<'a>(&'a self) -> BoxFuture<'a, Result<RawFrame, GuiBackendError>> {
+                let f = self.frame.clone();
+                Box::pin(async move { Ok(f) })
+            }
+            fn execute<'a>(&'a self, _op: BackendOp<'a>) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn execute_action_cancelable<'a>(
+                &'a self,
+                action: &'a ResolvedAction,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<(), GuiBackendError>> {
+                let cursor = Arc::clone(&self.cursor);
+                let target = match *action {
+                    ResolvedAction::Drag { x2, y2, .. } => Some((x2 as f64, y2 as f64)),
+                    ResolvedAction::Scroll {
+                        x: Some(x),
+                        y: Some(y),
+                        ..
+                    } => Some((x as f64, y as f64)),
+                    _ => None,
+                };
+                Box::pin(async move {
+                    if let Some(pos) = target {
+                        *cursor.lock().unwrap() = Some(pos);
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(())
+                })
+            }
+            fn cursor_pos(&self) -> Option<(f64, f64)> {
+                *self.cursor.lock().unwrap()
+            }
+        }
+        for legit_action in [
+            HandsAction::Drag {
+                x1: 1.0,
+                y1: 1.0,
+                x2: 50.0,
+                y2: 50.0,
+            },
+            HandsAction::Scroll {
+                x: 60.0,
+                y: 60.0,
+                dx: 0,
+                dy: 3,
+            },
+        ] {
+            let backend = MovingPointerBackend {
+                cursor: Arc::new(Mutex::new(Some((10.0, 10.0)))),
+                frame: RawFrame::solid_rgba(64, 36, [0, 0, 0, 255]),
+            };
+            let mut state = HandsSessionState {
+                expected_cursor: Some((10.0, 10.0)),
+                ..HandsSessionState::default()
+            };
+            let out = execute_gui_action_with_capture(
+                &CancellationToken::new(),
+                &backend,
+                &mut state,
+                legit_action.clone(),
+                &test_cfg(),
+                false,
+            )
+            .await;
+            assert!(
+                matches!(out, GuiActionOutcome::Ok(_)),
+                "pointer-moving action {legit_action:?} must not self-abort, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_profile_scales_with_screen_and_refresh_rate() {
+        let p_1080 = MotionProfile::for_screen((1920, 1080), None);
+        assert!((p_1080.step_px - 6.48).abs() < 0.01);
+        assert_eq!(p_1080.frame_interval, Duration::from_millis(16));
+
+        let p_4k = MotionProfile::for_screen((3840, 2160), Some(120.0));
+        assert!((p_4k.step_px - 12.96).abs() < 0.01);
+        assert!(p_4k.frame_interval < Duration::from_millis(9));
+
+        assert!((cursor_abort_tolerance_for_screen((1920, 1080)) - 12.0).abs() < 0.01);
+        assert!(cursor_abort_tolerance_for_screen((3840, 2160)) > 23.0);
+
+        let p = MotionProfile::for_screen((1920, 1080), None);
+        assert_eq!(p.interpolate_segment((10.0, 20.0), (14.0, 23.0), 16), vec![(14.0, 23.0)]);
+        assert_eq!(p.interpolate_segment((10.0, 20.0), (10.0, 20.0), 16), vec![(10.0, 20.0)]);
+        assert_eq!(p.interpolate_segment((0.0, 0.0), (100.0, 0.0), 1), vec![(100.0, 0.0)]);
+
+        let pts = p.interpolate_segment((0.0, 0.0), (64.8, 0.0), 48);
+        assert_eq!(pts.len(), 10);
+        assert_eq!(pts.last().copied(), Some((64.8, 0.0)));
+
+        let capped = p.interpolate_segment((0.0, 0.0), (1000.0, 0.0), 16);
+        assert_eq!(capped.len(), 16);
+        assert_eq!(capped.last().copied(), Some((1000.0, 0.0)));
     }
 }

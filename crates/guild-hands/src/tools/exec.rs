@@ -604,7 +604,13 @@ pub async fn execute_parsed_act_json(
                 )
                 .await
                 {
+                    if cancel.is_cancelled() {
+                        state.expected_cursor = None;
+                    }
                     return err;
+                }
+                if cancel.is_cancelled() {
+                    state.expected_cursor = None;
                 }
                 completed += 1;
             }
@@ -950,7 +956,13 @@ pub async fn execute_parsed_plan_json(
                 )
                 .await
                 {
+                    if cancel.is_cancelled() {
+                        state.expected_cursor = None;
+                    }
                     return err;
+                }
+                if cancel.is_cancelled() {
+                    state.expected_cursor = None;
                 }
             }
         }
@@ -1020,7 +1032,11 @@ pub async fn execute_parsed_plan_json(
                 };
                 let min_ok = exp.min_pct.is_none_or(|min| pct >= min);
                 if !changed_ok || !min_ok {
-                    let shot = capture_frame_value(cancel, b, state, cfg).await;
+                    let mut shot = capture_frame_value(cancel, b, state, cfg).await;
+                    if let Some(obj) = shot.as_object_mut() {
+                        obj.remove("changed");
+                        obj.remove("changed_pct");
+                    }
                     return merge_extra_fields(
                         shot,
                         &[

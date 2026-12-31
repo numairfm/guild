@@ -14,6 +14,89 @@ pub const MAX_TIMELINE_DURATION_MS: u64 = 60_000;
 pub const MAX_TIMELINE_HOLD_MS: u64 = 5_000;
 pub const DEFAULT_TIMELINE_HOLD_MS: u64 = 40;
 
+const PIXEL_STEP_OP_SHAPES: &[(&str, &str)] = &[
+    ("click", "click{x,y,button?,count?}"),
+    ("move", "move{x,y}"),
+    ("drag", "drag{x,y,x2,y2}"),
+    ("scroll", "scroll{x,y,dx?,dy?}"),
+    ("type", "type{text}"),
+    ("key", "key{combo}"),
+    ("wait", "wait{ms}"),
+];
+
+const A11Y_STEP_OP_SHAPES: &[(&str, &str)] = &[
+    ("press", "press{ref|name,role?}"),
+    ("toggle", "toggle{ref|name,role?}"),
+    ("select", "select{ref|name,role?}"),
+    ("focus", "focus{ref|name,role?}"),
+    ("set", "set{ref|name,role?,text}"),
+];
+
+pub(crate) const TIMELINE_OP_SHAPES: &[(&str, &str)] = &[
+    ("key_down", "key_down{at_ms,combo}"),
+    ("key_up", "key_up{at_ms,combo}"),
+    ("key_tap", "key_tap{at_ms,combo,hold_ms?}"),
+    ("pointer_move", "pointer_move{at_ms,x,y}"),
+    ("pointer_down", "pointer_down{at_ms,x,y,button?}"),
+    ("pointer_up", "pointer_up{at_ms,x,y,button?}"),
+    ("pointer_tap", "pointer_tap{at_ms,x,y,button?,hold_ms?}"),
+];
+
+pub(crate) fn step_op_names(allow_a11y: bool) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = PIXEL_STEP_OP_SHAPES.iter().map(|(n, _)| *n).collect();
+    if allow_a11y {
+        names.extend(A11Y_STEP_OP_SHAPES.iter().map(|(n, _)| *n));
+    }
+    names
+}
+
+pub(crate) fn timeline_op_names() -> Vec<&'static str> {
+    TIMELINE_OP_SHAPES.iter().map(|(n, _)| *n).collect()
+}
+
+pub(crate) fn step_op_shape(op: &str, allow_a11y: bool) -> Option<&'static str> {
+    if let Some((_, shape)) = PIXEL_STEP_OP_SHAPES.iter().find(|(name, _)| *name == op) {
+        return Some(shape);
+    }
+    if allow_a11y {
+        return A11Y_STEP_OP_SHAPES
+            .iter()
+            .find(|(name, _)| *name == op)
+            .map(|(_, shape)| *shape);
+    }
+    None
+}
+
+pub(crate) fn step_op_shapes_summary(allow_a11y: bool) -> String {
+    let mut parts: Vec<&str> = PIXEL_STEP_OP_SHAPES.iter().map(|(_, s)| *s).collect();
+    if allow_a11y {
+        parts.extend(A11Y_STEP_OP_SHAPES.iter().map(|(_, s)| *s));
+    }
+    parts.join(", ")
+}
+
+pub(crate) fn timeline_op_shape(op: &str) -> Option<&'static str> {
+    TIMELINE_OP_SHAPES
+        .iter()
+        .find(|(name, _)| *name == op)
+        .map(|(_, shape)| *shape)
+}
+
+pub(crate) fn timeline_op_shapes_summary() -> String {
+    TIMELINE_OP_SHAPES
+        .iter()
+        .map(|(_, s)| *s)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn with_shape_hint(err: String, shape: Option<&str>) -> String {
+    match shape {
+        Some(s) => format!("{err} (expected: {s})"),
+        None => err,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeeArgs {
     pub region: Option<(f64, f64, f64, f64)>,
@@ -431,7 +514,22 @@ fn parse_step_op(
     ctx: &str,
 ) -> Result<StepOp, String> {
     let op = req_non_empty_string(obj, "op", ctx)?;
-    match op.as_str() {
+    let Some(shape) = step_op_shape(&op, allow_a11y) else {
+        return Err(format!(
+            "unsupported step op '{op}' for {ctx} (expected one of: {})",
+            step_op_shapes_summary(allow_a11y)
+        ));
+    };
+    parse_step_op_inner(obj, &op, allow_a11y, ctx).map_err(|e| with_shape_hint(e, Some(shape)))
+}
+
+fn parse_step_op_inner(
+    obj: &serde_json::Map<String, Value>,
+    op: &str,
+    allow_a11y: bool,
+    ctx: &str,
+) -> Result<StepOp, String> {
+    match op {
         "click" => Ok(StepOp::Click {
             x: req_f64(obj, "x", ctx)?,
             y: req_f64(obj, "y", ctx)?,
@@ -485,7 +583,7 @@ fn parse_step_op(
                     "semantic step '{op}' requires either 'ref' or non-empty 'name'"
                 ));
             }
-            let (kind, text) = match op.as_str() {
+            let (kind, text) = match op {
                 "press" => (UiActionKind::Press, None),
                 "toggle" => (UiActionKind::Toggle, None),
                 "select" => (UiActionKind::Select, None),
@@ -503,7 +601,7 @@ fn parse_step_op(
             };
             Ok(StepOp::Semantic { kind, target, text })
         }
-        other => Err(format!("unsupported step op '{other}' for {ctx}")),
+        _ => unreachable!(),
     }
 }
 
@@ -541,7 +639,11 @@ pub fn parse_act_args(args: &Value, allow_a11y: bool) -> Result<ActArgs, String>
     for (i, item) in arr.iter().enumerate() {
         let ctx = format!("act.steps[{i}]");
         let step_obj = require_obj(item, &ctx)?;
-        reject_unknown_keys(step_obj, &allowed, &ctx)?;
+        let op_shape = step_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(|op| step_op_shape(op, allow_a11y));
+        reject_unknown_keys(step_obj, &allowed, &ctx).map_err(|e| with_shape_hint(e, op_shape))?;
         steps.push(parse_step_op(step_obj, allow_a11y, &ctx)?);
     }
     Ok(ActArgs { steps, see })
@@ -638,10 +740,14 @@ pub fn parse_plan_args(args: &Value, allow_a11y: bool) -> Result<PlanArgs, Strin
     for (i, item) in arr.iter().enumerate() {
         let ctx = format!("plan.steps[{i}]");
         let step_obj = require_obj(item, &ctx)?;
-        reject_unknown_keys(step_obj, &allowed, &ctx)?;
+        let op_shape = step_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(|op| step_op_shape(op, allow_a11y));
+        reject_unknown_keys(step_obj, &allowed, &ctx).map_err(|e| with_shape_hint(e, op_shape))?;
         let op = parse_step_op(step_obj, allow_a11y, &ctx)?;
         let from = if allow_a11y {
-            opt_string(step_obj, "from", &ctx)?
+            opt_string(step_obj, "from", &ctx).map_err(|e| with_shape_hint(e, op_shape))?
         } else {
             None
         };
@@ -654,15 +760,26 @@ pub fn parse_plan_args(args: &Value, allow_a11y: bool) -> Result<PlanArgs, Strin
                 }
             )
         {
-            return Err(format!(
-                "'from' precondition is only valid on 'set' steps ({ctx})"
+            return Err(with_shape_hint(
+                format!("'from' precondition is only valid on 'set' steps ({ctx})"),
+                op_shape,
             ));
         }
         let expect = match step_obj.get("expect") {
             None => None,
-            Some(v) => Some(parse_plan_expect(v, allow_a11y, &format!("{ctx}.expect"))?),
+            Some(v) => {
+                let exp = parse_plan_expect(v, allow_a11y, &format!("{ctx}.expect"))?;
+                if !exp.has_pixel_check() && !exp.has_semantic_check() {
+                    return Err(format!("{ctx}.expect must include at least one check"));
+                }
+                Some(exp)
+            }
         };
-        if from.is_some() || expect.is_some() {
+        if from.is_some()
+            || expect
+                .as_ref()
+                .is_some_and(|e| e.has_pixel_check() || e.has_semantic_check())
+        {
             any_check = true;
         }
         if op.is_assignment()
@@ -712,49 +829,71 @@ pub fn parse_timeline_args(args: &Value) -> Result<TimelineArgs, String> {
     for (i, item) in arr.iter().enumerate() {
         let ctx = format!("timeline.events[{i}]");
         let ev_obj = require_obj(item, &ctx)?;
-        reject_unknown_keys(ev_obj, &allowed, &ctx)?;
-        let at_ms = opt_u64_range(ev_obj, "at_ms", 0, MAX_TIMELINE_DURATION_MS, &ctx)?
-            .ok_or_else(|| format!("missing integer argument 'at_ms' for {ctx}"))?;
+        let op_shape = ev_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(timeline_op_shape);
+        reject_unknown_keys(ev_obj, &allowed, &ctx).map_err(|e| with_shape_hint(e, op_shape))?;
+        let at_ms = opt_u64_range(ev_obj, "at_ms", 0, MAX_TIMELINE_DURATION_MS, &ctx)
+            .map_err(|e| with_shape_hint(e, op_shape))?
+            .ok_or_else(|| {
+                with_shape_hint(format!("missing integer argument 'at_ms' for {ctx}"), op_shape)
+            })?;
         let op = req_non_empty_string(ev_obj, "op", &ctx)?;
-        let hold_ms = opt_u64_range(ev_obj, "hold_ms", 1, MAX_TIMELINE_HOLD_MS, &ctx)?
-            .unwrap_or(DEFAULT_TIMELINE_HOLD_MS);
-        let parsed_op = match op.as_str() {
-            "key_down" => RawTimelineOp::KeyDown {
-                combo: req_non_empty_string(ev_obj, "combo", &ctx)?,
-            },
-            "key_up" => RawTimelineOp::KeyUp {
-                combo: req_non_empty_string(ev_obj, "combo", &ctx)?,
-            },
-            "key_tap" => RawTimelineOp::KeyTap {
-                combo: req_non_empty_string(ev_obj, "combo", &ctx)?,
-                hold_ms,
-            },
-            "pointer_move" => RawTimelineOp::PointerMove {
-                x: req_f64(ev_obj, "x", &ctx)?,
-                y: req_f64(ev_obj, "y", &ctx)?,
-            },
-            "pointer_down" => RawTimelineOp::PointerDown {
-                x: req_f64(ev_obj, "x", &ctx)?,
-                y: req_f64(ev_obj, "y", &ctx)?,
-                button: parse_button(ev_obj, &ctx)?,
-            },
-            "pointer_up" => RawTimelineOp::PointerUp {
-                x: req_f64(ev_obj, "x", &ctx)?,
-                y: req_f64(ev_obj, "y", &ctx)?,
-                button: parse_button(ev_obj, &ctx)?,
-            },
-            "pointer_tap" => RawTimelineOp::PointerTap {
-                x: req_f64(ev_obj, "x", &ctx)?,
-                y: req_f64(ev_obj, "y", &ctx)?,
-                button: parse_button(ev_obj, &ctx)?,
-                hold_ms,
-            },
-            other => return Err(format!("unsupported timeline op '{other}' for {ctx}")),
+        let Some(shape) = op_shape else {
+            return Err(format!(
+                "unsupported timeline op '{op}' for {ctx} (expected one of: {})",
+                timeline_op_shapes_summary()
+            ));
         };
+        let parsed_op = parse_timeline_op_inner(ev_obj, &op, &ctx)
+            .map_err(|e| with_shape_hint(e, Some(shape)))?;
         events.push(RawTimelineEvent {
             at_ms,
             op: parsed_op,
         });
     }
     Ok(TimelineArgs { events, see })
+}
+
+fn parse_timeline_op_inner(
+    ev_obj: &serde_json::Map<String, Value>,
+    op: &str,
+    ctx: &str,
+) -> Result<RawTimelineOp, String> {
+    match op {
+        "key_down" => Ok(RawTimelineOp::KeyDown {
+            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+        }),
+        "key_up" => Ok(RawTimelineOp::KeyUp {
+            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+        }),
+        "key_tap" => Ok(RawTimelineOp::KeyTap {
+            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+            hold_ms: opt_u64_range(ev_obj, "hold_ms", 1, MAX_TIMELINE_HOLD_MS, ctx)?
+                .unwrap_or(DEFAULT_TIMELINE_HOLD_MS),
+        }),
+        "pointer_move" => Ok(RawTimelineOp::PointerMove {
+            x: req_f64(ev_obj, "x", ctx)?,
+            y: req_f64(ev_obj, "y", ctx)?,
+        }),
+        "pointer_down" => Ok(RawTimelineOp::PointerDown {
+            x: req_f64(ev_obj, "x", ctx)?,
+            y: req_f64(ev_obj, "y", ctx)?,
+            button: parse_button(ev_obj, ctx)?,
+        }),
+        "pointer_up" => Ok(RawTimelineOp::PointerUp {
+            x: req_f64(ev_obj, "x", ctx)?,
+            y: req_f64(ev_obj, "y", ctx)?,
+            button: parse_button(ev_obj, ctx)?,
+        }),
+        "pointer_tap" => Ok(RawTimelineOp::PointerTap {
+            x: req_f64(ev_obj, "x", ctx)?,
+            y: req_f64(ev_obj, "y", ctx)?,
+            button: parse_button(ev_obj, ctx)?,
+            hold_ms: opt_u64_range(ev_obj, "hold_ms", 1, MAX_TIMELINE_HOLD_MS, ctx)?
+                .unwrap_or(DEFAULT_TIMELINE_HOLD_MS),
+        }),
+        _ => unreachable!(),
+    }
 }

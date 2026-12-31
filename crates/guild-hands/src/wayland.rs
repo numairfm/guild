@@ -31,7 +31,8 @@ use crate::diff::RawFrame;
 use crate::eis_input::{EisInput, PointerTarget, TimelineCursorGuard};
 use crate::hands::{
     BackendOp, ClickButton, DEFAULT_HANDS_SETTLE_POLL_MS, DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
-    DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS, GuiBackend, GuiBackendError, ResolvedAction,
+    GuiBackend, GuiBackendError, MANUAL_MOUSE_MOVE_ERR_PREFIX, MotionProfile, ResolvedAction,
+    cursor_abort_tolerance_for_screen,
 };
 use crate::keymap::{
     XK_ALT_L, XK_CONTROL_L, XK_SHIFT_L, XK_SPACE, XK_SUPER_L, char_to_keysym, send_key_chord,
@@ -45,6 +46,7 @@ const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 const KEY_INTER_GAP_DELAY: Duration = Duration::from_millis(10);
 const POINTER_MOVE_SETTLE_DELAY: Duration = Duration::from_millis(40);
 const DRAG_SETTLE_DELAY: Duration = POINTER_MOVE_SETTLE_DELAY;
+const MAX_EXPANDED_TIMELINE_EVENTS: usize = 8_000;
 const CURSOR_POST_INJECT_GRACE: Duration = Duration::from_millis(100);
 // Discrete scroll step in libei v120 units (one wheel notch = 120).
 const EIS_SCROLL_NOTCH_V120: i32 = 120;
@@ -57,7 +59,6 @@ const BTN_MIDDLE: i32 = 0x112;
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CursorSample {
     pos: (f64, f64),
-    at: Instant,
 }
 
 #[derive(Default)]
@@ -65,8 +66,46 @@ struct SharedStreamState {
     latest_frame: Option<RawFrame>,
     negotiated_size: Option<(u32, u32)>,
     latest_cursor: Option<CursorSample>,
-    last_injected_at: Option<Instant>,
+    recent_moves: Vec<(Option<(f64, f64)>, Instant)>,
     error: Option<String>,
+}
+
+impl SharedStreamState {
+    fn record_injected_move(&mut self, to: (f64, f64), at: Instant) {
+        self.recent_moves
+            .retain(|(_, t)| at.saturating_duration_since(*t) < CURSOR_POST_INJECT_GRACE);
+        if self.recent_moves.is_empty() {
+            self.recent_moves.push((self.latest_cursor.map(|c| c.pos), at));
+        }
+        self.recent_moves.push((Some(to), at));
+    }
+
+    fn cursor_pos_at(&self, now: Instant) -> Option<(f64, f64)> {
+        let sample = self.latest_cursor?;
+        let mut active = self
+            .recent_moves
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < CURSOR_POST_INJECT_GRACE)
+            .peekable();
+        if active.peek().is_none() {
+            return Some(sample.pos);
+        }
+        for (pos, _) in active {
+            let Some(p) = pos else {
+                return None;
+            };
+            let dx = sample.pos.0 - p.0;
+            let dy = sample.pos.1 - p.1;
+            if (dx * dx + dy * dy).sqrt() <= DEFAULT_MOUSE_ABORT_TOLERANCE_PX {
+                return None;
+            }
+        }
+        Some(sample.pos)
+    }
+
+    fn cursor_pos(&self) -> Option<(f64, f64)> {
+        self.cursor_pos_at(Instant::now())
+    }
 }
 
 /// Cloneable read-only handle to the live PipeWire video stream.
@@ -416,9 +455,9 @@ impl WaylandPortalBackend {
         }
     }
 
-    fn mark_injected(&self) {
+    fn record_injected_move(&self, to: (f64, f64)) {
         let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_injected_at = Some(Instant::now());
+        st.record_injected_move(to, Instant::now());
     }
 
     async fn move_pointer_abs(&self, x: i32, y: i32) -> Result<(), GuiBackendError> {
@@ -426,7 +465,7 @@ impl WaylandPortalBackend {
         let max_y = self.screen_size.1.saturating_sub(1) as f64;
         let cx = (x as f64).clamp(0.0, max_x);
         let cy = (y as f64).clamp(0.0, max_y);
-        self.mark_injected();
+        self.record_injected_move((cx, cy));
         self.eis.motion_absolute(cx, cy).await
     }
 
@@ -489,12 +528,7 @@ impl GuiBackend for WaylandPortalBackend {
 
     fn cursor_pos(&self) -> Option<(f64, f64)> {
         let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let sample = st.latest_cursor?;
-        if cursor_sample_is_fresh(sample.at, st.last_injected_at) {
-            Some(sample.pos)
-        } else {
-            None
-        }
+        st.cursor_pos()
     }
 
     fn execute_timeline<'a>(
@@ -529,129 +563,29 @@ impl WaylandPortalBackend {
         expected_cursor: Option<(f64, f64)>,
         cancel: &CancellationToken,
     ) -> Result<crate::hands::TimelineSummary, GuiBackendError> {
-        use crate::eis_input::{ActorTimelineEvent, ActorTimelineOp};
-        use crate::hands::{ClickButton, TimelineOp, TimelineSummary};
+        use crate::hands::TimelineSummary;
 
         let (sw, sh) = self.screen_size;
-        let max_x = sw.saturating_sub(1) as f64;
-        let max_y = sh.saturating_sub(1) as f64;
-        let clamp_xy = |x: i32, y: i32| ((x as f64).clamp(0.0, max_x), (y as f64).clamp(0.0, max_y));
-        let btn_code = |b: ClickButton| match b {
-            ClickButton::Left => BTN_LEFT as u32,
-            ClickButton::Right => BTN_RIGHT as u32,
-            ClickButton::Middle => BTN_MIDDLE as u32,
-        };
-
-        const MAX_EXPANDED_TIMELINE_EVENTS: usize = 8_000;
-        let mut expanded: Vec<ActorTimelineEvent> = Vec::with_capacity(events.len());
-        let resolve_combo = |combo: &str| -> Result<Vec<u32>, GuiBackendError> {
+        let expanded = expand_timeline_events(events, (sw, sh), |combo| {
             let (mut codes, keycode) = self.resolve_combo_codes(combo)?;
             codes.push(keycode);
             Ok(codes)
-        };
-        let push_key = |out: &mut Vec<ActorTimelineEvent>, at: Duration, codes: &[u32], pressed: bool| {
-            let iter: Box<dyn Iterator<Item = &u32>> = if pressed {
-                Box::new(codes.iter())
-            } else {
-                Box::new(codes.iter().rev())
-            };
-            for &kc in iter {
-                out.push(ActorTimelineEvent {
-                    at,
-                    op: ActorTimelineOp::Key {
-                        evdev_keycode: kc,
-                        pressed,
-                    },
-                });
-            }
-        };
-        let push_button = |out: &mut Vec<ActorTimelineEvent>, at: Duration, x: i32, y: i32, button: ClickButton, pressed: bool| {
-            let (cx, cy) = clamp_xy(x, y);
-            out.push(ActorTimelineEvent {
-                at,
-                op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
-            });
-            out.push(ActorTimelineEvent {
-                at,
-                op: ActorTimelineOp::Button {
-                    evdev_code: btn_code(button),
-                    pressed,
-                },
-            });
-        };
-        for ev in events {
-            let at = Duration::from_millis(ev.at_ms);
-            match &ev.op {
-                TimelineOp::KeyDown { combo } => {
-                    push_key(&mut expanded, at, &resolve_combo(combo)?, true);
-                }
-                TimelineOp::KeyUp { combo } => {
-                    push_key(&mut expanded, at, &resolve_combo(combo)?, false);
-                }
-                TimelineOp::KeyTap { combo, hold_ms } => {
-                    let codes = resolve_combo(combo)?;
-                    let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
-                    push_key(&mut expanded, at, &codes, true);
-                    push_key(&mut expanded, up_at, &codes, false);
-                }
-                TimelineOp::PointerMove { x, y } => {
-                    let (cx, cy) = clamp_xy(*x, *y);
-                    expanded.push(ActorTimelineEvent {
-                        at,
-                        op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
-                    });
-                }
-                TimelineOp::PointerDown { x, y, button } => {
-                    push_button(&mut expanded, at, *x, *y, *button, true);
-                }
-                TimelineOp::PointerUp { x, y, button } => {
-                    push_button(&mut expanded, at, *x, *y, *button, false);
-                }
-                TimelineOp::PointerTap {
-                    x,
-                    y,
-                    button,
-                    hold_ms,
-                } => {
-                    let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
-                    push_button(&mut expanded, at, *x, *y, *button, true);
-                    expanded.push(ActorTimelineEvent {
-                        at: up_at,
-                        op: ActorTimelineOp::Button {
-                            evdev_code: btn_code(*button),
-                            pressed: false,
-                        },
-                    });
-                }
-            }
-            if expanded.len() > MAX_EXPANDED_TIMELINE_EVENTS {
-                return Err(GuiBackendError::Input(format!(
-                    "expanded timeline exceeds {MAX_EXPANDED_TIMELINE_EVENTS} events"
-                )));
-            }
-        }
-        expanded.sort_by_key(|e| e.at);
+        })?;
 
         let initial_expected = expected_cursor.or_else(|| self.cursor_pos());
         let shared_inject = Arc::clone(&self.shared);
         let shared_read = Arc::clone(&self.shared);
         let cursor_guard = TimelineCursorGuard {
-            idle_gap_threshold: Duration::from_millis(DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS),
             poll_interval: Duration::from_millis(DEFAULT_HANDS_SETTLE_POLL_MS),
             tolerance_px: DEFAULT_MOUSE_ABORT_TOLERANCE_PX,
             expected_cursor: initial_expected,
-            on_inject: Box::new(move || {
+            on_inject: Box::new(move |pos| {
                 let mut st = shared_inject.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_injected_at = Some(Instant::now());
+                st.record_injected_move(pos, Instant::now());
             }),
             read_cursor: Box::new(move || {
                 let st = shared_read.lock().unwrap_or_else(|e| e.into_inner());
-                let sample = st.latest_cursor?;
-                if cursor_sample_is_fresh(sample.at, st.last_injected_at) {
-                    Some(sample.pos)
-                } else {
-                    None
-                }
+                st.cursor_pos()
             }),
         };
 
@@ -660,9 +594,6 @@ impl WaylandPortalBackend {
             .eis
             .play_timeline(expanded, cancel.clone(), Some(cursor_guard))
             .await?;
-        if summary.last_pointer_pos.is_some() && !summary.user_moved_mouse {
-            self.mark_injected();
-        }
         Ok(TimelineSummary {
             events_played: summary.events_played,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -778,9 +709,6 @@ impl WaylandPortalBackend {
                         |px, py| self.move_pointer_abs(px, py),
                         |state| async move {
                             let pressed = matches!(state, KeyState::Pressed);
-                            if pressed {
-                                self.mark_injected();
-                            }
                             self.eis.button(code, pressed).await
                         },
                     )
@@ -793,18 +721,28 @@ impl WaylandPortalBackend {
                     self.move_pointer_abs(*x, *y).await
                 }
                 ResolvedAction::Drag { x1, y1, x2, y2 } => {
+                    let profile = MotionProfile::for_screen(self.screen_size, None);
+                    let shared_chk = Arc::clone(&self.shared);
+                    let tol = cursor_abort_tolerance_for_screen(self.screen_size);
                     run_drag_with_cancel(
                         cancel,
                         (*x1, *y1),
                         (*x2, *y2),
                         DRAG_SETTLE_DELAY,
+                        profile,
                         |x, y| self.move_pointer_abs(x, y),
                         |state| async move {
                             let pressed = matches!(state, KeyState::Pressed);
-                            if pressed {
-                                self.mark_injected();
-                            }
                             self.eis.button(BTN_LEFT as u32, pressed).await
+                        },
+                        move |expected| {
+                            let st = shared_chk.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(observed) = st.cursor_pos() else {
+                                return false;
+                            };
+                            let dx = observed.0 - expected.0;
+                            let dy = observed.1 - expected.1;
+                            (dx * dx + dy * dy).sqrt() > tol
                         },
                     )
                     .await
@@ -861,19 +799,195 @@ fn stream_is_healthy(has_error: bool, has_quit_tx: bool, thread_alive: bool) -> 
     !has_error && has_quit_tx && thread_alive
 }
 
-async fn run_drag_with_cancel<Move, MoveFut, Btn, BtnFut>(
+fn expand_timeline_events<F>(
+    events: &[crate::hands::TimelineEvent],
+    screen_size: (u32, u32),
+    mut resolve_combo: F,
+) -> Result<Vec<crate::eis_input::ActorTimelineEvent>, GuiBackendError>
+where
+    F: FnMut(&str) -> Result<Vec<u32>, GuiBackendError>,
+{
+    use crate::eis_input::{ActorTimelineEvent, ActorTimelineOp};
+    use crate::hands::TimelineOp;
+
+    let (sw, sh) = screen_size;
+    let max_x = sw.saturating_sub(1) as f64;
+    let max_y = sh.saturating_sub(1) as f64;
+    let clamp_xy = |x: i32, y: i32| ((x as f64).clamp(0.0, max_x), (y as f64).clamp(0.0, max_y));
+    let btn_code = |b: ClickButton| match b {
+        ClickButton::Left => BTN_LEFT as u32,
+        ClickButton::Right => BTN_RIGHT as u32,
+        ClickButton::Middle => BTN_MIDDLE as u32,
+    };
+
+    let mut raw: Vec<ActorTimelineEvent> = Vec::with_capacity(events.len());
+    let push_key =
+        |out: &mut Vec<ActorTimelineEvent>, at: Duration, codes: &[u32], pressed: bool| {
+            let iter: Box<dyn Iterator<Item = &u32>> = if pressed {
+                Box::new(codes.iter())
+            } else {
+                Box::new(codes.iter().rev())
+            };
+            for &kc in iter {
+                out.push(ActorTimelineEvent {
+                    at,
+                    op: ActorTimelineOp::Key {
+                        evdev_keycode: kc,
+                        pressed,
+                    },
+                });
+            }
+        };
+    let push_button = |out: &mut Vec<ActorTimelineEvent>,
+                       at: Duration,
+                       x: i32,
+                       y: i32,
+                       button: ClickButton,
+                       pressed: bool| {
+        let (cx, cy) = clamp_xy(x, y);
+        out.push(ActorTimelineEvent {
+            at,
+            op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
+        });
+        out.push(ActorTimelineEvent {
+            at,
+            op: ActorTimelineOp::Button {
+                evdev_code: btn_code(button),
+                pressed,
+            },
+        });
+    };
+
+    for ev in events {
+        let at = Duration::from_millis(ev.at_ms);
+        match &ev.op {
+            TimelineOp::KeyDown { combo } => {
+                push_key(&mut raw, at, &resolve_combo(combo)?, true);
+            }
+            TimelineOp::KeyUp { combo } => {
+                push_key(&mut raw, at, &resolve_combo(combo)?, false);
+            }
+            TimelineOp::KeyTap { combo, hold_ms } => {
+                let codes = resolve_combo(combo)?;
+                let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
+                push_key(&mut raw, at, &codes, true);
+                push_key(&mut raw, up_at, &codes, false);
+            }
+            TimelineOp::PointerMove { x, y } => {
+                let (cx, cy) = clamp_xy(*x, *y);
+                raw.push(ActorTimelineEvent {
+                    at,
+                    op: ActorTimelineOp::MotionAbsolute { x: cx, y: cy },
+                });
+            }
+            TimelineOp::PointerDown { x, y, button } => {
+                push_button(&mut raw, at, *x, *y, *button, true);
+            }
+            TimelineOp::PointerUp { x, y, button } => {
+                push_button(&mut raw, at, *x, *y, *button, false);
+            }
+            TimelineOp::PointerTap {
+                x,
+                y,
+                button,
+                hold_ms,
+            } => {
+                let up_at = Duration::from_millis(ev.at_ms.saturating_add(*hold_ms));
+                push_button(&mut raw, at, *x, *y, *button, true);
+                raw.push(ActorTimelineEvent {
+                    at: up_at,
+                    op: ActorTimelineOp::Button {
+                        evdev_code: btn_code(*button),
+                        pressed: false,
+                    },
+                });
+            }
+        }
+        if raw.len() > MAX_EXPANDED_TIMELINE_EVENTS {
+            return Err(GuiBackendError::Input(format!(
+                "expanded timeline exceeds {MAX_EXPANDED_TIMELINE_EVENTS} events"
+            )));
+        }
+    }
+    raw.sort_by_key(|e| e.at);
+
+    let profile = MotionProfile::for_screen(screen_size, None);
+    let min_step_ms = profile.frame_interval.as_millis().max(1) as usize;
+    let mut remaining_budget = MAX_EXPANDED_TIMELINE_EVENTS.saturating_sub(raw.len());
+    let mut held_buttons: Vec<u32> = Vec::new();
+    let mut last_pos: Option<(Duration, (f64, f64))> = None;
+    let mut expanded: Vec<ActorTimelineEvent> = Vec::with_capacity(raw.len());
+
+    for ev in raw {
+        match ev.op {
+            ActorTimelineOp::Button {
+                evdev_code,
+                pressed,
+            } => {
+                if pressed {
+                    if !held_buttons.contains(&evdev_code) {
+                        held_buttons.push(evdev_code);
+                    }
+                } else {
+                    held_buttons.retain(|&c| c != evdev_code);
+                }
+                expanded.push(ev);
+            }
+            ActorTimelineOp::MotionAbsolute { x, y } => {
+                if !held_buttons.is_empty()
+                    && let Some((t0, p0)) = last_pos
+                    && ev.at > t0
+                    && remaining_budget > 0
+                {
+                    let dt = ev.at.saturating_sub(t0);
+                    let max_for_dt = (dt.as_millis() as usize) / min_step_ms;
+                    if max_for_dt > 0 {
+                        let max_steps = (max_for_dt + 1).min(remaining_budget.saturating_add(1));
+                        let samples = profile.interpolate_segment(p0, (x, y), max_steps);
+                        let total = samples.len();
+                        let dt_nanos = dt.as_nanos() as f64;
+                        for (idx, (px, py)) in samples.into_iter().take(total - 1).enumerate() {
+                            let frac = (idx + 1) as f64 / total as f64;
+                            let at = t0 + Duration::from_nanos((dt_nanos * frac).round() as u64);
+                            if at > t0 && at < ev.at {
+                                expanded.push(ActorTimelineEvent {
+                                    at,
+                                    op: ActorTimelineOp::MotionAbsolute { x: px, y: py },
+                                });
+                                remaining_budget -= 1;
+                            }
+                        }
+                    }
+                }
+                expanded.push(ev);
+                last_pos = Some((ev.at, (x, y)));
+            }
+            ActorTimelineOp::Key { .. } => {
+                expanded.push(ev);
+            }
+        }
+    }
+
+    Ok(expanded)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_drag_with_cancel<Move, MoveFut, Btn, BtnFut, Check>(
     cancel: &CancellationToken,
     start: (i32, i32),
     end: (i32, i32),
     settle_delay: Duration,
+    profile: MotionProfile,
     mut move_to: Move,
     mut send_button: Btn,
+    mut user_moved_cursor: Check,
 ) -> Result<(), GuiBackendError>
 where
     Move: FnMut(i32, i32) -> MoveFut,
     MoveFut: std::future::Future<Output = Result<(), GuiBackendError>>,
     Btn: FnMut(KeyState) -> BtnFut,
     BtnFut: std::future::Future<Output = Result<(), GuiBackendError>>,
+    Check: FnMut((f64, f64)) -> bool,
 {
     tokio::select! {
         biased;
@@ -890,21 +1004,52 @@ where
     }
     send_button(KeyState::Pressed).await?;
 
+    let path: Vec<(i32, i32)> = profile
+        .interpolate_segment(
+            (start.0 as f64, start.1 as f64),
+            (end.0 as f64, end.1 as f64),
+            profile.max_drag_steps,
+        )
+        .into_iter()
+        .map(|(px, py)| (px.round() as i32, py.round() as i32))
+        .collect();
+    let mut expected = (start.0 as f64, start.1 as f64);
+
     let drag_res = async {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(GuiBackendError::Input("drag cancelled".into())),
             _ = tokio::time::sleep(settle_delay) => {}
         }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(GuiBackendError::Input("drag cancelled".into())),
-            res = move_to(end.0, end.1) => res?,
+        for (idx, (px, py)) in path.iter().copied().enumerate() {
+            if user_moved_cursor(expected) {
+                return Err(GuiBackendError::Input(format!(
+                    "{MANUAL_MOUSE_MOVE_ERR_PREFIX}user moved mouse during drag"
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(GuiBackendError::Input("drag cancelled".into())),
+                res = move_to(px, py) => res?,
+            }
+            expected = (px as f64, py as f64);
+            if idx + 1 < path.len() && !profile.frame_interval.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(GuiBackendError::Input("drag cancelled".into())),
+                    _ = tokio::time::sleep(profile.frame_interval) => {}
+                }
+            }
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(GuiBackendError::Input("drag cancelled".into())),
             _ = tokio::time::sleep(settle_delay) => {}
+        }
+        if user_moved_cursor(expected) {
+            return Err(GuiBackendError::Input(format!(
+                "{MANUAL_MOUSE_MOVE_ERR_PREFIX}user moved mouse during drag"
+            )));
         }
         Ok(())
     }
@@ -919,15 +1064,6 @@ where
         (Err(drag_err), Err(rel_err)) => Err(GuiBackendError::Input(format!(
             "{drag_err}; release also failed: {rel_err}"
         ))),
-    }
-}
-
-fn cursor_sample_is_fresh(sample_at: Instant, last_injected_at: Option<Instant>) -> bool {
-    match last_injected_at {
-        None => true,
-        Some(injected) => sample_at
-            .checked_duration_since(injected)
-            .is_some_and(|elapsed| elapsed >= CURSOR_POST_INJECT_GRACE),
     }
 }
 
@@ -1518,7 +1654,6 @@ fn run_pipewire_loop(
             let Some(mut buf) = stream.dequeue_buffer() else {
                 return;
             };
-            let now = Instant::now();
             // Read SPA_META_Cursor position.x/y directly (hotspot varies across cursor shapes).
             let cursor_pos = buf
                 .find_meta::<MetaCursor>()
@@ -1553,7 +1688,7 @@ fn run_pipewire_loop(
 
             let mut st = shared_cb.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = cursor_pos {
-                st.latest_cursor = Some(CursorSample { pos, at: now });
+                st.latest_cursor = Some(CursorSample { pos });
             }
             if let Some(frame) = frame {
                 st.latest_frame = Some(frame);
@@ -1853,24 +1988,141 @@ mod tests {
     }
 
     #[test]
-    fn cursor_sample_freshness_rejects_pre_injection_and_grace_window_samples() {
+    fn cursor_pos_at_handles_single_move_chain_unseeded_and_wall_clock_expiry() {
         let t0 = Instant::now();
-        assert!(cursor_sample_is_fresh(t0, None));
+        let mut st = SharedStreamState {
+            latest_cursor: Some(CursorSample {
+                pos: (100.0, 100.0),
+            }),
+            ..SharedStreamState::default()
+        };
+        assert_eq!(st.cursor_pos_at(t0), Some((100.0, 100.0)));
+
+        // Single seeded move: suppress both from and to endpoints, surface drift, expire on wall clock.
         let t1 = t0 + Duration::from_millis(5);
-        assert!(!cursor_sample_is_fresh(t0, Some(t1)));
-        assert!(!cursor_sample_is_fresh(t1, Some(t1)));
-        assert!(!cursor_sample_is_fresh(
-            t1 + Duration::from_millis(99),
-            Some(t1)
-        ));
-        assert!(cursor_sample_is_fresh(
-            t1 + Duration::from_millis(100),
-            Some(t1)
-        ));
-        assert!(cursor_sample_is_fresh(
-            t1 + Duration::from_millis(250),
-            Some(t1)
-        ));
+        st.record_injected_move((400.0, 300.0), t1);
+        assert_eq!(st.cursor_pos_at(t1 + Duration::from_millis(15)), None);
+        st.latest_cursor = Some(CursorSample {
+            pos: (400.0, 300.0),
+        });
+        assert_eq!(st.cursor_pos_at(t1 + Duration::from_millis(20)), None);
+        st.latest_cursor = Some(CursorSample {
+            pos: (700.0, 500.0),
+        });
+        assert_eq!(
+            st.cursor_pos_at(t1 + Duration::from_millis(20)),
+            Some((700.0, 500.0))
+        );
+        // Wall-clock expiry with no new frame: even returning near `from` surfaces after grace.
+        st.latest_cursor = Some(CursorSample {
+            pos: (100.0, 100.0),
+        });
+        assert_eq!(
+            st.cursor_pos_at(t1 + Duration::from_millis(100)),
+            Some((100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn cursor_pos_at_rapid_two_move_chain_suppresses_stale_pre_move_and_surfaces_user_move() {
+        let t0 = Instant::now();
+        let mut st = SharedStreamState {
+            latest_cursor: Some(CursorSample {
+                pos: (100.0, 100.0),
+            }),
+            ..SharedStreamState::default()
+        };
+        st.record_injected_move((400.0, 300.0), t0 + Duration::from_millis(10));
+        st.record_injected_move((500.0, 350.0), t0 + Duration::from_millis(50));
+
+        // Stale pre-move frame (100, 100) stays suppressed while move 1 is inside grace.
+        assert_eq!(st.cursor_pos_at(t0 + Duration::from_millis(60)), None);
+
+        // Move 1 and move 2 endpoints also stay suppressed.
+        st.latest_cursor = Some(CursorSample {
+            pos: (400.0, 300.0),
+        });
+        assert_eq!(st.cursor_pos_at(t0 + Duration::from_millis(60)), None);
+        st.latest_cursor = Some(CursorSample {
+            pos: (500.0, 350.0),
+        });
+        assert_eq!(st.cursor_pos_at(t0 + Duration::from_millis(60)), None);
+
+        // Genuine user move far from all endpoints surfaces immediately.
+        st.latest_cursor = Some(CursorSample {
+            pos: (900.0, 600.0),
+        });
+        assert_eq!(
+            st.cursor_pos_at(t0 + Duration::from_millis(60)),
+            Some((900.0, 600.0))
+        );
+
+        // After move 1 expires (t0 + 110ms) but move 2 is still active (expires t0 + 150ms):
+        // old `from` (100, 100) surfaces, while move 2 target (500, 350) stays suppressed.
+        st.latest_cursor = Some(CursorSample {
+            pos: (100.0, 100.0),
+        });
+        assert_eq!(
+            st.cursor_pos_at(t0 + Duration::from_millis(110)),
+            Some((100.0, 100.0))
+        );
+        st.latest_cursor = Some(CursorSample {
+            pos: (500.0, 350.0),
+        });
+        assert_eq!(st.cursor_pos_at(t0 + Duration::from_millis(110)), None);
+
+        // After all moves expire on wall clock with no new frame, (500, 350) surfaces.
+        assert_eq!(
+            st.cursor_pos_at(t0 + Duration::from_millis(150)),
+            Some((500.0, 350.0))
+        );
+    }
+
+    #[test]
+    fn cursor_pos_at_unseeded_first_move_chained_within_grace_stays_suppressed_until_expiry() {
+        let t0 = Instant::now();
+        let mut st = SharedStreamState::default();
+        st.record_injected_move((400.0, 300.0), t0 + Duration::from_millis(10));
+        st.record_injected_move((500.0, 350.0), t0 + Duration::from_millis(50));
+
+        // Even a far frame stays suppressed while the initial unseeded `None` is active.
+        st.latest_cursor = Some(CursorSample {
+            pos: (900.0, 600.0),
+        });
+        assert_eq!(st.cursor_pos_at(t0 + Duration::from_millis(60)), None);
+
+        // Once the unseeded entry expires at t0 + 110ms (without needing a newer frame), it surfaces.
+        assert_eq!(
+            st.cursor_pos_at(t0 + Duration::from_millis(110)),
+            Some((900.0, 600.0))
+        );
+    }
+
+    #[test]
+    fn record_injected_move_prunes_expired_entries_and_re_seeds_from_latest_cursor() {
+        let t0 = Instant::now();
+        let mut st = SharedStreamState {
+            latest_cursor: Some(CursorSample {
+                pos: (100.0, 100.0),
+            }),
+            ..SharedStreamState::default()
+        };
+        st.record_injected_move((400.0, 300.0), t0 + Duration::from_millis(10));
+        assert_eq!(st.recent_moves.len(), 2);
+        assert_eq!(st.recent_moves[0].0, Some((100.0, 100.0)));
+        assert_eq!(st.recent_moves[1].0, Some((400.0, 300.0)));
+
+        st.record_injected_move((500.0, 350.0), t0 + Duration::from_millis(75));
+        assert_eq!(st.recent_moves.len(), 3);
+        assert_eq!(st.recent_moves[2].0, Some((500.0, 350.0)));
+
+        st.latest_cursor = Some(CursorSample {
+            pos: (900.0, 600.0),
+        });
+        st.record_injected_move((600.0, 400.0), t0 + Duration::from_millis(260));
+        assert_eq!(st.recent_moves.len(), 2);
+        assert_eq!(st.recent_moves[0].0, Some((900.0, 600.0)));
+        assert_eq!(st.recent_moves[1].0, Some((600.0, 400.0)));
     }
 
     #[tokio::test]
@@ -1949,6 +2201,10 @@ mod tests {
             (10, 20),
             (300, 400),
             Duration::from_millis(200),
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
             move |x, y| {
                 let ev_move = ev_move.clone();
                 async move {
@@ -1971,6 +2227,7 @@ mod tests {
                     Ok(())
                 }
             },
+            |_| false,
         )
         .await
         .expect_err("expected cancel error");
@@ -1996,6 +2253,10 @@ mod tests {
             (10, 20),
             (300, 400),
             Duration::from_millis(1),
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
             move |x, y| {
                 let ev_move = ev_move.clone();
                 let n = mc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2019,14 +2280,17 @@ mod tests {
                     Ok(())
                 }
             },
+            |_| false,
         )
         .await
         .expect_err("expected move error");
         assert!(err.to_string().contains("move boom"), "{err}");
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec!["move:10,20", "press", "move:300,400", "release"]
-        );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4, "{recorded:?}");
+        assert_eq!(recorded[0], "move:10,20");
+        assert_eq!(recorded[1], "press");
+        assert!(recorded[2].starts_with("move:"), "{recorded:?}");
+        assert_eq!(recorded[3], "release");
     }
 
     #[test]
@@ -2049,6 +2313,10 @@ mod tests {
             (10, 20),
             (300, 400),
             Duration::from_millis(50),
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
             |_x, _y| async { Ok(()) },
             move |state| {
                 let ev_btn = ev_btn.clone();
@@ -2057,6 +2325,7 @@ mod tests {
                     Ok(())
                 }
             },
+            |_| false,
         )
         .await
         .expect_err("expected cancel error");
@@ -2273,5 +2542,295 @@ mod tests {
                 (0xffe3, KeyState::Released),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn run_drag_with_cancel_interpolates_held_motion_and_ends_exactly() {
+        let cancel = CancellationToken::new();
+        let moves = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+        let btns = Arc::new(Mutex::new(Vec::<KeyState>::new()));
+
+        let moves_cb = moves.clone();
+        let btns_cb = btns.clone();
+        run_drag_with_cancel(
+            &cancel,
+            (500, 265),
+            (545, 165),
+            Duration::ZERO,
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
+            move |x, y| {
+                let moves_cb = moves_cb.clone();
+                async move {
+                    moves_cb.lock().unwrap().push((x, y));
+                    Ok(())
+                }
+            },
+            move |state| {
+                let btns_cb = btns_cb.clone();
+                async move {
+                    btns_cb.lock().unwrap().push(state);
+                    Ok(())
+                }
+            },
+            |_| false,
+        )
+        .await
+        .expect("drag should succeed");
+
+        let path = moves.lock().unwrap().clone();
+        assert_eq!(path.first().copied(), Some((500, 265)));
+        assert_eq!(path.last().copied(), Some((545, 165)));
+        assert!(path.len() > 10, "expected dense drag path, got {path:?}");
+        assert_eq!(*btns.lock().unwrap(), vec![KeyState::Pressed, KeyState::Released]);
+
+        // Under halfway lag smoothing (next = 0.5 * prev + 0.5 * target),
+        // the smoothed endpoint must stay within a few pixels of the target.
+        let mut sx = path[0].0 as f64;
+        let mut sy = path[0].1 as f64;
+        for (x, y) in &path[1..] {
+            sx = 0.5 * sx + 0.5 * (*x as f64);
+            sy = 0.5 * sy + 0.5 * (*y as f64);
+        }
+        let err_px = ((sx - 545.0).powi(2) + (sy - 165.0).powi(2)).sqrt();
+        assert!(err_px <= 7.0, "smoothed endpoint lag too large: {err_px:.2}px");
+    }
+
+    #[tokio::test]
+    async fn run_drag_with_cancel_short_drag_sends_start_and_end_only() {
+        let cancel = CancellationToken::new();
+        let moves = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+        let moves_cb = moves.clone();
+        run_drag_with_cancel(
+            &cancel,
+            (10, 10),
+            (14, 13),
+            Duration::ZERO,
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
+            move |x, y| {
+                let moves_cb = moves_cb.clone();
+                async move {
+                    moves_cb.lock().unwrap().push((x, y));
+                    Ok(())
+                }
+            },
+            |_state| async { Ok(()) },
+            |_| false,
+        )
+        .await
+        .expect("short drag should succeed");
+
+        assert_eq!(*moves.lock().unwrap(), vec![(10, 10), (14, 13)]);
+    }
+
+    #[tokio::test]
+    async fn run_drag_with_cancel_aborts_mid_drag_on_cursor_drift_and_releases() {
+        let cancel = CancellationToken::new();
+        let moves = Arc::new(Mutex::new(Vec::<(i32, i32)>::new()));
+        let btns = Arc::new(Mutex::new(Vec::<KeyState>::new()));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let moves_cb = moves.clone();
+        let btns_cb = btns.clone();
+        let checks_cb = checks.clone();
+        let err = run_drag_with_cancel(
+            &cancel,
+            (100, 100),
+            (400, 100),
+            Duration::ZERO,
+            MotionProfile {
+                frame_interval: Duration::ZERO,
+                ..MotionProfile::for_screen((1920, 1080), None)
+            },
+            move |x, y| {
+                let moves_cb = moves_cb.clone();
+                async move {
+                    moves_cb.lock().unwrap().push((x, y));
+                    Ok(())
+                }
+            },
+            move |state| {
+                let btns_cb = btns_cb.clone();
+                async move {
+                    btns_cb.lock().unwrap().push(state);
+                    Ok(())
+                }
+            },
+            move |_expected| checks_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3,
+        )
+        .await
+        .expect_err("mid-drag drift should abort");
+
+        assert!(
+            matches!(&err, GuiBackendError::Input(msg) if msg.starts_with(MANUAL_MOUSE_MOVE_ERR_PREFIX)),
+            "{err}"
+        );
+        assert_eq!(*btns.lock().unwrap(), vec![KeyState::Pressed, KeyState::Released]);
+        assert!(moves.lock().unwrap().len() < 10, "should stop early on drift");
+    }
+
+    #[test]
+    fn expand_timeline_events_interpolates_held_moves_only() {
+        use crate::eis_input::ActorTimelineOp;
+        use crate::hands::{TimelineEvent, TimelineOp};
+
+        let events = vec![
+            // Out of order on purpose to verify stable sort happens before interpolation.
+            TimelineEvent {
+                at_ms: 120,
+                op: TimelineOp::PointerMove { x: 690, y: 265 },
+            },
+            TimelineEvent {
+                at_ms: 0,
+                op: TimelineOp::PointerMove { x: 640, y: 255 },
+            },
+            // Unheld jump before press must stay uninterpolated.
+            TimelineEvent {
+                at_ms: 50,
+                op: TimelineOp::PointerDown {
+                    x: 640,
+                    y: 255,
+                    button: ClickButton::Left,
+                },
+            },
+            // Zero-duration jump while held must not invent intermediate timestamps.
+            TimelineEvent {
+                at_ms: 120,
+                op: TimelineOp::PointerMove { x: 740, y: 265 },
+            },
+            // Held move into pointer_up interpolates smoothly across [120, 200].
+            TimelineEvent {
+                at_ms: 200,
+                op: TimelineOp::PointerUp {
+                    x: 740,
+                    y: 325,
+                    button: ClickButton::Left,
+                },
+            },
+        ];
+
+        let expanded = expand_timeline_events(&events, (1280, 720), |_| Ok(vec![30]))
+            .expect("expand should succeed");
+        let motion_times: Vec<(u64, f64, f64)> = expanded
+            .iter()
+            .filter_map(|e| match e.op {
+                ActorTimelineOp::MotionAbsolute { x, y } => Some((e.at.as_millis() as u64, x, y)),
+                _ => None,
+            })
+            .collect();
+
+        // Check timestamps stay non-decreasing.
+        for pair in motion_times.windows(2) {
+            assert!(pair[0].0 <= pair[1].0, "timestamps out of order: {pair:?}");
+        }
+        // Held move [50, 120] produced intermediate samples strictly between 50 and 120.
+        let seg1: Vec<_> = motion_times.iter().filter(|(t, _, _)| *t > 50 && *t < 120).collect();
+        assert!(!seg1.is_empty(), "expected held samples in (50, 120), got {motion_times:?}");
+        // Held move into pointer_up [120, 200] produced intermediate samples strictly between 120 and 200.
+        let seg2: Vec<_> = motion_times.iter().filter(|(t, _, _)| *t > 120 && *t < 200).collect();
+        assert!(!seg2.is_empty(), "expected held samples in (120, 200), got {motion_times:?}");
+        // Unheld interval (0, 50) has zero interpolated samples.
+        let unheld: Vec<_> = motion_times.iter().filter(|(t, _, _)| *t > 0 && *t < 50).collect();
+        assert!(unheld.is_empty(), "unheld interval must not interpolate: {unheld:?}");
+        // Exact final position preserved.
+        assert_eq!(motion_times.last().copied(), Some((200, 740.0, 325.0)));
+
+        // Sparse 15-point circle from w-54c32790 converges cleanly under halfway smoothing.
+        let circle = vec![
+            TimelineEvent { at_ms: 0, op: TimelineOp::PointerMove { x: 640, y: 255 } },
+            TimelineEvent { at_ms: 50, op: TimelineOp::PointerDown { x: 640, y: 255, button: ClickButton::Left } },
+            TimelineEvent { at_ms: 120, op: TimelineOp::PointerMove { x: 690, y: 265 } },
+            TimelineEvent { at_ms: 190, op: TimelineOp::PointerMove { x: 735, y: 300 } },
+            TimelineEvent { at_ms: 260, op: TimelineOp::PointerMove { x: 765, y: 350 } },
+            TimelineEvent { at_ms: 330, op: TimelineOp::PointerMove { x: 770, y: 405 } },
+            TimelineEvent { at_ms: 400, op: TimelineOp::PointerMove { x: 740, y: 465 } },
+            TimelineEvent { at_ms: 470, op: TimelineOp::PointerMove { x: 690, y: 500 } },
+            TimelineEvent { at_ms: 540, op: TimelineOp::PointerMove { x: 640, y: 515 } },
+            TimelineEvent { at_ms: 610, op: TimelineOp::PointerMove { x: 590, y: 500 } },
+            TimelineEvent { at_ms: 680, op: TimelineOp::PointerMove { x: 540, y: 465 } },
+            TimelineEvent { at_ms: 750, op: TimelineOp::PointerMove { x: 515, y: 405 } },
+            TimelineEvent { at_ms: 820, op: TimelineOp::PointerMove { x: 515, y: 350 } },
+            TimelineEvent { at_ms: 890, op: TimelineOp::PointerMove { x: 545, y: 300 } },
+            TimelineEvent { at_ms: 960, op: TimelineOp::PointerMove { x: 590, y: 265 } },
+            TimelineEvent { at_ms: 1030, op: TimelineOp::PointerMove { x: 640, y: 255 } },
+            TimelineEvent { at_ms: 1100, op: TimelineOp::PointerUp { x: 640, y: 255, button: ClickButton::Left } },
+        ];
+        let expanded_circle = expand_timeline_events(&circle, (1280, 720), |_| Ok(vec![30]))
+            .expect("circle expand should succeed");
+        let pts: Vec<(f64, f64)> = expanded_circle
+            .iter()
+            .filter_map(|e| match e.op {
+                ActorTimelineOp::MotionAbsolute { x, y } => Some((x, y)),
+                _ => None,
+            })
+            .collect();
+        let (mut sx, mut sy) = pts[0];
+        for &(x, y) in &pts[1..] {
+            sx = 0.5 * sx + 0.5 * x;
+            sy = 0.5 * sy + 0.5 * y;
+        }
+        let end_err = ((sx - 640.0).powi(2) + (sy - 255.0).powi(2)).sqrt();
+        assert!(end_err <= 6.5, "circle endpoint error too large: {end_err:.2}px");
+    }
+
+    #[test]
+    fn expand_timeline_events_interpolates_during_pointer_tap_and_respects_budget() {
+        use crate::eis_input::ActorTimelineOp;
+        use crate::hands::{TimelineEvent, TimelineOp};
+
+        let events = vec![
+            TimelineEvent {
+                at_ms: 0,
+                op: TimelineOp::PointerTap {
+                    x: 100,
+                    y: 100,
+                    button: ClickButton::Left,
+                    hold_ms: 200,
+                },
+            },
+            TimelineEvent {
+                at_ms: 100,
+                op: TimelineOp::PointerMove { x: 220, y: 100 },
+            },
+        ];
+        let expanded = expand_timeline_events(&events, (1280, 720), |_| Ok(vec![30]))
+            .expect("tap expand should succeed");
+        let mid: Vec<_> = expanded
+            .iter()
+            .filter(|e| {
+                matches!(e.op, ActorTimelineOp::MotionAbsolute { .. })
+                    && e.at.as_millis() > 0
+                    && e.at.as_millis() < 100
+            })
+            .collect();
+        assert!(!mid.is_empty(), "expected motion samples during pointer_tap hold");
+
+        // Large sparse timeline must never exceed MAX_EXPANDED_TIMELINE_EVENTS.
+        let mut huge = Vec::new();
+        huge.push(TimelineEvent {
+            at_ms: 0,
+            op: TimelineOp::PointerDown {
+                x: 0,
+                y: 0,
+                button: ClickButton::Left,
+            },
+        });
+        for i in 1..=200 {
+            huge.push(TimelineEvent {
+                at_ms: i * 100,
+                op: TimelineOp::PointerMove {
+                    x: if i % 2 == 0 { 0 } else { 1200 },
+                    y: 300,
+                },
+            });
+        }
+        let expanded_huge = expand_timeline_events(&huge, (1280, 720), |_| Ok(vec![30]))
+            .expect("budget cap should avoid overflowing expanded timeline");
+        assert!(expanded_huge.len() <= MAX_EXPANDED_TIMELINE_EVENTS);
     }
 }

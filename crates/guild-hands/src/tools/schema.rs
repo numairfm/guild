@@ -5,7 +5,8 @@ use crate::hands::MAX_SCROLL_TICKS;
 
 use super::parse::{
     MAX_ACT_STEPS, MAX_PLAN_STEPS, MAX_TIMELINE_DURATION_MS, MAX_TIMELINE_EVENTS,
-    MAX_TIMELINE_HOLD_MS, MAX_WAIT_MS,
+    MAX_TIMELINE_HOLD_MS, MAX_WAIT_MS, step_op_names, step_op_shapes_summary, timeline_op_names,
+    timeline_op_shapes_summary,
 };
 
 /// Canonical MCP-compatible tool definitions (all 5 Shape 1 verbs).
@@ -31,11 +32,7 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
     let mut step_props = json!({
         "op": {
             "type": "string",
-            "enum": if a11y_enabled {
-                json!(["click", "move", "drag", "scroll", "type", "key", "wait", "press", "toggle", "select", "focus", "set"])
-            } else {
-                json!(["click", "move", "drag", "scroll", "type", "key", "wait"])
-            }
+            "enum": step_op_names(a11y_enabled)
         },
         "x": { "type": "number" },
         "y": { "type": "number" },
@@ -103,6 +100,8 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
         obj.insert("window".into(), json!({ "type": "string" }));
     }
 
+    let step_shapes = step_op_shapes_summary(a11y_enabled);
+    let timeline_shapes = timeline_op_shapes_summary();
     let mut tools = vec![
         json!({
             "name": "see",
@@ -117,7 +116,7 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
         }),
         json!({
             "name": "act",
-            "description": format!("Run 1 to {MAX_ACT_STEPS} desktop steps in order. Captures one settled screenshot at the end when see is true (default true if any step uses pixel input)."),
+            "description": format!("Run 1 to {MAX_ACT_STEPS} desktop steps in order. Captures one settled screenshot at the end when see is true (default true if any step uses pixel input). Shapes: {step_shapes}."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -140,7 +139,7 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
         }),
         json!({
             "name": "plan",
-            "description": format!("Run 1 to {MAX_PLAN_STEPS} checked steps. Verifies each expect (and optional from) before continuing; pixel checks prove visible change, not meaning. Stops on first mismatch and never auto-replays."),
+            "description": format!("Run 1 to {MAX_PLAN_STEPS} checked steps. Verifies each expect (and optional from) before continuing; pixel checks prove visible change, not meaning. Stops on first mismatch and never auto-replays. Shapes: {step_shapes}."),
             "inputSchema": {
                 "type": "object",
                 "properties": plan_props,
@@ -150,7 +149,7 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
         }),
         json!({
             "name": "timeline",
-            "description": "Play timed key/pointer events (ms from start) with up-front validation and cancel-safe release. Optional final screenshot.",
+            "description": format!("Play timed key/pointer events (ms from start) with up-front validation and cancel-safe release. Optional final screenshot. Shapes: {timeline_shapes}."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -162,8 +161,8 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
                             "type": "object",
                             "properties": {
                                 "at_ms": { "type": "integer", "minimum": 0, "maximum": MAX_TIMELINE_DURATION_MS },
-                                "op": { "type": "string", "enum": ["key_down", "key_up", "key_tap", "pointer_down", "pointer_move", "pointer_up", "pointer_tap"] },
-                                "combo": { "type": "string" },
+                                "op": { "type": "string", "enum": timeline_op_names() },
+                                "combo": { "type": "string", "minLength": 1 },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
                                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
