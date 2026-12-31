@@ -27,73 +27,6 @@ pub const DEFAULT_MOUSE_ABORT_TOLERANCE_PX: f64 = 12.0;
 pub const DEFAULT_STILL_CURSOR_WAIT_MS: u64 = 2_000;
 pub const DEFAULT_STILL_CURSOR_TOLERANCE_PX: f64 = 4.0;
 pub const DEFAULT_TIMELINE_IDLE_GAP_CHECK_MS: u64 = 120;
-/// Fallback frame interval (~60 Hz) when a display backend does not report refresh rate.
-pub(crate) const DEFAULT_MOTION_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-/// Fraction of the shorter screen edge used as one held-pointer step so motion
-/// scales consistently across 720p, 1080p, 1440p, and 4K displays.
-const MOTION_STEP_SCREEN_FRACTION: f64 = 0.006;
-const MIN_MOTION_STEP_PX: f64 = 4.0;
-/// Fraction of the shorter screen edge used for manual cursor-drift detection.
-const ABORT_TOLERANCE_SCREEN_FRACTION: f64 = 0.011;
-/// Maximum interpolated samples emitted per drag so long drags stay responsive.
-pub(crate) const MAX_DRAG_INTERPOLATED_STEPS: usize = 48;
-/// Prefix used when a backend aborts a pointer-moving action due to user cursor movement.
-pub(crate) const MANUAL_MOUSE_MOVE_ERR_PREFIX: &str = "manual mouse move detected: ";
-
-/// Display-independent held-pointer motion parameters shared across drag and timeline.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct MotionProfile {
-    pub step_px: f64,
-    pub frame_interval: Duration,
-    pub max_drag_steps: usize,
-}
-
-impl MotionProfile {
-    pub(crate) fn for_screen(screen_size: (u32, u32), refresh_hz: Option<f64>) -> Self {
-        let min_dim = screen_size.0.min(screen_size.1) as f64;
-        let step_px = (min_dim * MOTION_STEP_SCREEN_FRACTION).max(MIN_MOTION_STEP_PX);
-        let frame_interval = match refresh_hz {
-            Some(hz) if hz.is_finite() && hz > 0.0 => {
-                Duration::from_secs_f64((1.0 / hz).clamp(1.0 / 240.0, 1.0 / 30.0))
-            }
-            _ => DEFAULT_MOTION_FRAME_INTERVAL,
-        };
-        Self {
-            step_px,
-            frame_interval,
-            max_drag_steps: MAX_DRAG_INTERPOLATED_STEPS,
-        }
-    }
-
-    /// Generates linear pointer samples along a held-button move, excluding `start`
-    /// and always ending exactly at `end`.
-    pub(crate) fn interpolate_segment(
-        self,
-        start: (f64, f64),
-        end: (f64, f64),
-        max_steps: usize,
-    ) -> Vec<(f64, f64)> {
-        let dx = end.0 - start.0;
-        let dy = end.1 - start.1;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if !dist.is_finite() || self.step_px <= 0.0 || max_steps <= 1 || dist <= self.step_px {
-            return vec![end];
-        }
-        let steps = (dist / self.step_px).ceil().min(max_steps as f64) as usize;
-        let mut out = Vec::with_capacity(steps);
-        for i in 1..steps {
-            let t = i as f64 / steps as f64;
-            out.push((start.0 + dx * t, start.1 + dy * t));
-        }
-        out.push(end);
-        out
-    }
-}
-
-pub(crate) fn cursor_abort_tolerance_for_screen(screen_size: (u32, u32)) -> f64 {
-    let min_dim = screen_size.0.min(screen_size.1) as f64;
-    (min_dim * ABORT_TOLERANCE_SCREEN_FRACTION).max(DEFAULT_MOUSE_ABORT_TOLERANCE_PX)
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -491,13 +424,6 @@ fn finish_step_result(
     }
     if let Err(err) = res {
         state.expected_cursor = None;
-        if let GuiBackendError::Input(msg) = &err
-            && msg.starts_with(MANUAL_MOUSE_MOVE_ERR_PREFIX)
-        {
-            return Some(GuiActionOutcome::aborted_by_user(
-                HandsAbortReason::ManualMouseMove,
-            ));
-        }
         return Some(if cancel.is_cancelled() {
             cancel_outcome()
         } else {
@@ -2537,32 +2463,5 @@ mod tests {
                 "pointer-moving action {legit_action:?} must not self-abort, got {out:?}"
             );
         }
-    }
-
-    #[test]
-    fn motion_profile_scales_with_screen_and_refresh_rate() {
-        let p_1080 = MotionProfile::for_screen((1920, 1080), None);
-        assert!((p_1080.step_px - 6.48).abs() < 0.01);
-        assert_eq!(p_1080.frame_interval, Duration::from_millis(16));
-
-        let p_4k = MotionProfile::for_screen((3840, 2160), Some(120.0));
-        assert!((p_4k.step_px - 12.96).abs() < 0.01);
-        assert!(p_4k.frame_interval < Duration::from_millis(9));
-
-        assert!((cursor_abort_tolerance_for_screen((1920, 1080)) - 12.0).abs() < 0.01);
-        assert!(cursor_abort_tolerance_for_screen((3840, 2160)) > 23.0);
-
-        let p = MotionProfile::for_screen((1920, 1080), None);
-        assert_eq!(p.interpolate_segment((10.0, 20.0), (14.0, 23.0), 16), vec![(14.0, 23.0)]);
-        assert_eq!(p.interpolate_segment((10.0, 20.0), (10.0, 20.0), 16), vec![(10.0, 20.0)]);
-        assert_eq!(p.interpolate_segment((0.0, 0.0), (100.0, 0.0), 1), vec![(100.0, 0.0)]);
-
-        let pts = p.interpolate_segment((0.0, 0.0), (64.8, 0.0), 48);
-        assert_eq!(pts.len(), 10);
-        assert_eq!(pts.last().copied(), Some((64.8, 0.0)));
-
-        let capped = p.interpolate_segment((0.0, 0.0), (1000.0, 0.0), 16);
-        assert_eq!(capped.len(), 16);
-        assert_eq!(capped.last().copied(), Some((1000.0, 0.0)));
     }
 }

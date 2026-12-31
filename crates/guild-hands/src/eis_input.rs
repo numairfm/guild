@@ -99,6 +99,7 @@ pub(crate) struct ActorTimelineEvent {
 }
 
 pub(crate) struct TimelineCursorGuard {
+    pub idle_gap_threshold: Duration,
     pub poll_interval: Duration,
     pub tolerance_px: f64,
     pub expected_cursor: Option<(f64, f64)>,
@@ -1226,7 +1227,10 @@ where
         let target_at = events[idx].at;
         let due = start + target_at;
         let now = tokio::time::Instant::now();
-        let poll_this_gap = cursor_guard.is_some();
+        let gap = due.saturating_duration_since(now);
+        let poll_this_gap = cursor_guard
+            .as_ref()
+            .is_some_and(|g| gap > g.idle_gap_threshold);
         if poll_this_gap && cursor_guard.as_mut().is_some_and(TimelineCursorGuard::cursor_moved) {
             aborted = true;
             user_moved_mouse = true;
@@ -2805,6 +2809,7 @@ mod tests {
             });
 
             let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
                 poll_interval: Duration::from_millis(15),
                 tolerance_px: 12.0,
                 expected_cursor: Some((100.0, 100.0)),
@@ -2859,9 +2864,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeline_short_gap_aborts_on_drift_and_releases_held_key() {
+    async fn timeline_short_gap_skips_polling_to_avoid_mid_stroke_false_aborts() {
         let keys = with_test_eis_server(|eis| async move {
             let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
                 poll_interval: Duration::from_millis(10),
                 tolerance_px: 12.0,
                 expected_cursor: Some((100.0, 100.0)),
@@ -2883,32 +2889,24 @@ mod tests {
                         pressed: false,
                     },
                 },
-                ActorTimelineEvent {
-                    at: Duration::from_millis(110),
-                    op: ActorTimelineOp::Key {
-                        evdev_keycode: 31,
-                        pressed: true,
-                    },
-                },
             ];
             let summary = eis
                 .play_timeline(events, CancellationToken::new(), Some(guard))
                 .await
                 .expect("play_timeline");
-            assert!(summary.aborted, "expected aborted=true, got {summary:?}");
-            assert!(
-                summary.user_moved_mouse,
-                "expected user_moved_mouse=true, got {summary:?}"
-            );
-            assert!(summary.events_played < 3, "remaining events must not play");
+            assert!(!summary.aborted, "short gap under 120ms must not self-abort");
+            assert!(!summary.user_moved_mouse);
+            assert_eq!(summary.events_played, 2);
             eis.close();
         })
         .await;
 
-        assert!(
-            !keys.contains(&(30, eis::keyboard::KeyState::Press))
-                || keys.contains(&(30, eis::keyboard::KeyState::Released)),
-            "held key must be released on short-gap mouse-move abort, got {keys:?}"
+        assert_eq!(
+            keys,
+            vec![
+                (30, eis::keyboard::KeyState::Press),
+                (30, eis::keyboard::KeyState::Released),
+            ]
         );
     }
 
@@ -2918,6 +2916,7 @@ mod tests {
             let injected = Arc::new(Mutex::new(0usize));
             let injected_cb = Arc::clone(&injected);
             let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
                 poll_interval: Duration::from_millis(15),
                 tolerance_px: 12.0,
                 expected_cursor: Some((100.0, 100.0)),
@@ -2973,6 +2972,7 @@ mod tests {
             let injected = Arc::new(Mutex::new(Vec::<(f64, f64)>::new()));
             let injected_cb = Arc::clone(&injected);
             let guard = TimelineCursorGuard {
+                idle_gap_threshold: Duration::from_millis(120),
                 poll_interval: Duration::from_millis(15),
                 tolerance_px: 12.0,
                 expected_cursor: Some((100.0, 100.0)),
