@@ -938,17 +938,30 @@ fn record_if_fatal(state: &mut ActorState, res: &Result<(), GuiBackendError>) ->
 }
 
 impl ActorState {
+    fn preferred_held_device<'a>(
+        &self,
+        held: impl IntoIterator<Item = (&'a Device, &'a BTreeSet<u32>)>,
+        code: u32,
+        preferred: Option<&Device>,
+    ) -> Option<Device> {
+        held.into_iter()
+            .filter(|(_, codes)| codes.contains(&code))
+            .max_by_key(|(dev, _)| {
+                (
+                    self.is_device_ready(dev),
+                    preferred.is_some_and(|p| p == *dev),
+                )
+            })
+            .map(|(dev, _)| dev.clone())
+    }
+
     fn queue_button(
         &mut self,
         evdev_code: u32,
         pressed: bool,
     ) -> Result<ei::Device, GuiBackendError> {
         if !pressed
-            && let Some(dev) = self
-                .held_buttons
-                .iter()
-                .find(|(_, codes)| codes.contains(&evdev_code))
-                .map(|(dev, _)| dev.clone())
+            && let Some(dev) = self.preferred_held_device(&self.held_buttons, evdev_code, None)
         {
             if !self.is_device_ready(&dev) {
                 return Err(GuiBackendError::Input(
@@ -1001,12 +1014,10 @@ impl ActorState {
         evdev_keycode: u32,
         pressed: bool,
     ) -> Result<ei::Device, GuiBackendError> {
+        let preferred_kbd = self.active_keyboard.as_ref().map(|k| &k.dev);
         if !pressed
-            && let Some(dev) = self
-                .held_keys
-                .iter()
-                .find(|(_, keys)| keys.contains(&evdev_keycode))
-                .map(|(dev, _)| dev.clone())
+            && let Some(dev) =
+                self.preferred_held_device(&self.held_keys, evdev_keycode, preferred_kbd)
         {
             if !self.is_device_ready(&dev) {
                 return Err(GuiBackendError::Input(
@@ -3362,5 +3373,258 @@ mod tests {
     #[tokio::test]
     async fn eis_pausing_button_device_sends_no_spurious_release_to_sibling() {
         run_coexisting_button_devices_case(true).await;
+    }
+
+    #[tokio::test]
+    async fn eis_button_release_prefers_ready_holder_over_paused_holder() {
+        let mut successes = 0usize;
+        let mut failures = 0usize;
+        for _ in 0..32 {
+            let (client_fd, server_sock) = make_socketpair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let pause_btn0 = Arc::new(AtomicBool::new(false));
+            let pause_bg = Arc::clone(&pause_btn0);
+            let btn_events =
+                Arc::new(Mutex::new(Vec::<(String, u32, eis::button::ButtonState)>::new()));
+            let be_bg = Arc::clone(&btn_events);
+
+            let server_thread = std::thread::spawn(move || {
+                let ctx = eis::Context::new(server_sock).expect("ctx");
+                let resp = run_server_handshake(&ctx);
+                let dev_ver = *resp.negotiated_interfaces.get("ei_device").unwrap_or(&1);
+                let seat = setup_seat(&resp.connection, &ctx);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if drain_server(&ctx)
+                        .iter()
+                        .any(|r| matches!(r, eis::Request::Seat(_, eis::seat::Request::Bind { .. })))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let _ = add_keyboard(&seat, dev_ver, "kbd", Some(("us", "")), &ctx);
+                let _ = add_pointer_abs(
+                    &seat,
+                    dev_ver,
+                    "ptr",
+                    &[(0, 0, 1920, 1080, 1.0, None)],
+                    false,
+                    true,
+                    &ctx,
+                );
+                let btn0_dev = seat.device(dev_ver);
+                btn0_dev.name("btn-0");
+                btn0_dev.device_type(eis::device::DeviceType::Virtual);
+                let btn0_iface = btn0_dev.interface::<eis::Button>(1);
+                btn0_dev.done();
+                let btn1_dev = seat.device(dev_ver);
+                btn1_dev.name("btn-1");
+                btn1_dev.device_type(eis::device::DeviceType::Virtual);
+                let btn1_iface = btn1_dev.interface::<eis::Button>(1);
+                btn1_dev.done();
+                let _ = ctx.flush();
+
+                let mut serial = 2u32;
+                let mut paused = false;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if pause_bg.load(Ordering::Relaxed) && !paused {
+                        btn0_dev.paused(serial);
+                        serial += 1;
+                        let _ = ctx.flush();
+                        paused = true;
+                    }
+                    for req in drain_server(&ctx) {
+                        match req {
+                            eis::Request::Device(d, eis::device::Request::Ready) => {
+                                d.resumed(serial);
+                                serial += 1;
+                                let _ = ctx.flush();
+                            }
+                            eis::Request::Button(b, eis::button::Request::Button { button, state }) => {
+                                let label = if b == btn0_iface {
+                                    "btn-0"
+                                } else if b == btn1_iface {
+                                    "btn-1"
+                                } else {
+                                    "unknown"
+                                };
+                                be_bg.lock().unwrap().push((label.to_owned(), button, state));
+                            }
+                            _ => {}
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let eis = EisInput::connect(client_fd, PointerTarget::default())
+                .await
+                .expect("connect");
+            eis.button(272, true).await.expect("press 272 on btn-0");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !btn_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(label, code, state)| {
+                    label == "btn-0"
+                        && *code == 272
+                        && *state == eis::button::ButtonState::Press
+                })
+            {
+                assert!(std::time::Instant::now() < deadline, "timeout waiting for btn-0 press");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            pause_btn0.store(true, Ordering::Relaxed);
+            while !btn_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(label, code, state)| {
+                    label == "btn-1"
+                        && *code == 272
+                        && *state == eis::button::ButtonState::Press
+                })
+            {
+                assert!(std::time::Instant::now() < deadline, "timeout waiting for btn-1 press");
+                let _ = eis.button(272, true).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            match eis.button(272, false).await {
+                Ok(()) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !btn_events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, code, state)| {
+                            *code == 272 && *state == eis::button::ButtonState::Released
+                        })
+                    {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timeout waiting for button release event"
+                        );
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let events = btn_events.lock().unwrap();
+                    let last_release = events
+                        .iter()
+                        .rev()
+                        .find(|(_, code, state)| {
+                            *code == 272 && *state == eis::button::ButtonState::Released
+                        })
+                        .expect("release event must be recorded");
+                    assert_eq!(
+                        last_release.0, "btn-1",
+                        "release must go to ready holder btn-1, events={events:?}"
+                    );
+                    successes += 1;
+                }
+                Err(_) => failures += 1,
+            }
+            eis.close();
+            stop.store(true, Ordering::Relaxed);
+            server_thread.join().unwrap();
+        }
+        assert_eq!(
+            failures, 0,
+            "button release picked paused holder {failures} times (successes={successes})"
+        );
+    }
+
+    #[tokio::test]
+    async fn eis_key_release_prefers_ready_holder_over_paused_holder() {
+        let mut successes = 0usize;
+        let mut failures = 0usize;
+        for _ in 0..32 {
+            let (client_fd, server_sock) = make_socketpair();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let pause_k0 = Arc::new(AtomicBool::new(false));
+            let pause_bg = Arc::clone(&pause_k0);
+            let add_k1 = Arc::new(AtomicBool::new(false));
+            let add_bg = Arc::clone(&add_k1);
+
+            let server_thread = std::thread::spawn(move || {
+                let ctx = eis::Context::new(server_sock).expect("ctx");
+                let resp = run_server_handshake(&ctx);
+                let dev_ver = *resp.negotiated_interfaces.get("ei_device").unwrap_or(&1);
+                let seat = setup_seat(&resp.connection, &ctx);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if drain_server(&ctx)
+                        .iter()
+                        .any(|r| matches!(r, eis::Request::Seat(_, eis::seat::Request::Bind { .. })))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let (k0_dev, _) = add_keyboard(&seat, dev_ver, "kbd-0", Some(("us", "")), &ctx);
+                let _ = add_pointer_abs(
+                    &seat,
+                    dev_ver,
+                    "ptr",
+                    &[(0, 0, 1920, 1080, 1.0, None)],
+                    true,
+                    true,
+                    &ctx,
+                );
+                let mut serial = 2u32;
+                let mut paused = false;
+                let mut added = false;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if pause_bg.load(Ordering::Relaxed) && !paused {
+                        k0_dev.paused(serial);
+                        serial += 1;
+                        let _ = ctx.flush();
+                        paused = true;
+                    }
+                    if add_bg.load(Ordering::Relaxed) && !added {
+                        let _ = add_keyboard(&seat, dev_ver, "kbd-1", Some(("fr", "")), &ctx);
+                        let _ = ctx.flush();
+                        added = true;
+                    }
+                    for req in drain_server(&ctx) {
+                        if let eis::Request::Device(d, eis::device::Request::Ready) = req {
+                            d.resumed(serial);
+                            serial += 1;
+                            let _ = ctx.flush();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let eis = EisInput::connect(client_fd, PointerTarget::default())
+                .await
+                .expect("connect");
+            eis.key(30, true).await.expect("press 30 on kbd-0");
+            pause_k0.store(true, Ordering::Relaxed);
+            add_k1.store(true, Ordering::Relaxed);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while eis.lookup_char('a').map(|c| c.evdev_keycode) != Some(16) {
+                assert!(std::time::Instant::now() < deadline, "timeout waiting for kbd-1");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while eis.key(30, true).await.is_err() {
+                assert!(std::time::Instant::now() < deadline, "timeout pressing 30 on kbd-1");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            match eis.key(30, false).await {
+                Ok(()) => successes += 1,
+                Err(_) => failures += 1,
+            }
+            eis.close();
+            stop.store(true, Ordering::Relaxed);
+            server_thread.join().unwrap();
+        }
+        assert_eq!(
+            failures, 0,
+            "key release picked paused holder {failures} times (successes={successes})"
+        );
     }
 }

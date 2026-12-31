@@ -4,8 +4,8 @@ use guild_hands::BoxFuture;
 use guild_hands::a11y::{A11yBackend, A11ySession, UiSnapshotOptions, default_a11y_backend};
 use guild_hands::hands::{GuiActionOutcome, GuiBackend, HandsConfig, HandsSessionState};
 use guild_hands::{
-    execute_parsed_act_json, execute_parsed_plan_json, execute_see, execute_timeline_json,
-    is_a11y_tool, parse_act_args, parse_observe_args, parse_plan_args, tool_definitions,
+    execute_parsed_act_json, execute_see, execute_timeline_json,
+    is_a11y_tool, parse_act_args, parse_observe_args, tool_definitions,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -336,51 +336,6 @@ impl<P: BackendProvider> McpServer<P> {
                     }
                 } else {
                     execute_parsed_act_json(
-                        &self.cancel,
-                        None,
-                        Some(self.a11y.as_ref()),
-                        Some(&mut self.a11y_session),
-                        &mut self.state,
-                        parsed,
-                        &self.config,
-                    )
-                    .await
-                };
-                if needs_pixel && !self.provider.is_healthy() {
-                    self.provider.reset();
-                }
-                Ok(format_json_result(val))
-            }
-            "plan" => {
-                let parsed = match parse_plan_args(&args, true) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        return Ok(format_json_result(json!({
-                            "status": "invalid_argument",
-                            "error": msg,
-                            "retryable": false
-                        })));
-                    }
-                };
-                let needs_pixel = parsed.needs_pixel_backend();
-                let val = if needs_pixel {
-                    match self.provider.ensure_connected().await {
-                        Ok(backend) => {
-                            execute_parsed_plan_json(
-                                &self.cancel,
-                                Some(backend),
-                                Some(self.a11y.as_ref()),
-                                Some(&mut self.a11y_session),
-                                &mut self.state,
-                                parsed,
-                                &self.config,
-                            )
-                            .await
-                        }
-                        Err(err) => json!({ "status": "failed", "error": err, "retryable": true }),
-                    }
-                } else {
-                    execute_parsed_plan_json(
                         &self.cancel,
                         None,
                         Some(self.a11y.as_ref()),

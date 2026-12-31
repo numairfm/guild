@@ -4,18 +4,18 @@ use crate::a11y::MAX_UI_SNAPSHOT_ELEMENTS;
 use crate::hands::MAX_SCROLL_TICKS;
 
 use super::parse::{
-    MAX_ACT_STEPS, MAX_PLAN_STEPS, MAX_TIMELINE_DURATION_MS, MAX_TIMELINE_EVENTS,
-    MAX_TIMELINE_HOLD_MS, MAX_WAIT_MS, step_op_names, step_op_shapes_summary, timeline_op_names,
+    MAX_ACT_STEPS, MAX_TIMELINE_DURATION_MS, MAX_TIMELINE_EVENTS, MAX_TIMELINE_HOLD_MS,
+    MAX_WAIT_MS, step_op_names, step_op_shapes_summary, timeline_op_names,
     timeline_op_shapes_summary,
 };
 
-/// Canonical MCP-compatible tool definitions (all 5 Shape 1 verbs).
+/// Canonical MCP-compatible tool definitions (all 4 verbs, or 3 pixel-only).
 pub fn tool_definitions() -> Value {
     tool_definitions_for(true)
 }
 
-/// Returns the 4 pixel-first verbs when `a11y_enabled` is `false`, or all 5
-/// Shape 1 verbs (`observe`, `see`, `act`, `plan`, `timeline`) when `true`.
+/// Returns the 3 pixel-first verbs when `a11y_enabled` is `false`, or all 4
+/// verbs (`observe`, `see`, `act`, `timeline`) when `true`.
 pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
     let region_schema = json!({
         "type": "object",
@@ -47,57 +47,9 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
         "ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS }
     });
     if a11y_enabled && let Some(obj) = step_props.as_object_mut() {
-        obj.insert("ref".into(), json!({ "type": "string" }));
+        obj.insert("ref".into(), json!({ "type": "string", "minLength": 1 }));
         obj.insert("role".into(), json!({ "type": "string" }));
         obj.insert("name".into(), json!({ "type": "string" }));
-    }
-
-    let mut expect_props = json!({
-        "changed": { "type": "boolean" },
-        "region": region_schema,
-        "min_pct": { "type": "number", "minimum": 0, "maximum": 100 }
-    });
-    if a11y_enabled && let Some(obj) = expect_props.as_object_mut() {
-        obj.insert("role".into(), json!({ "type": "string" }));
-        obj.insert("name".into(), json!({ "type": "string" }));
-        obj.insert("value".into(), json!({ "type": "string" }));
-        obj.insert("checked".into(), json!({ "type": "boolean" }));
-        obj.insert("selected".into(), json!({ "type": "boolean" }));
-        obj.insert("window".into(), json!({ "type": "string" }));
-    }
-
-    let mut plan_step_props = step_props.clone();
-    if let Some(obj) = plan_step_props.as_object_mut() {
-        obj.insert(
-            "expect".into(),
-            json!({
-                "type": "object",
-                "properties": expect_props,
-                "additionalProperties": false
-            }),
-        );
-        if a11y_enabled {
-            obj.insert("from".into(), json!({ "type": "string" }));
-        }
-    }
-
-    let mut plan_props = json!({
-        "steps": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": MAX_PLAN_STEPS,
-            "items": {
-                "type": "object",
-                "properties": plan_step_props,
-                "required": ["op"],
-                "additionalProperties": false
-            }
-        },
-        "see": { "type": "boolean" }
-    });
-    if a11y_enabled && let Some(obj) = plan_props.as_object_mut() {
-        obj.insert("app".into(), json!({ "type": "string" }));
-        obj.insert("window".into(), json!({ "type": "string" }));
     }
 
     let step_shapes = step_op_shapes_summary(a11y_enabled);
@@ -133,16 +85,6 @@ pub fn tool_definitions_for(a11y_enabled: bool) -> Value {
                     },
                     "see": { "type": "boolean" }
                 },
-                "required": ["steps"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "plan",
-            "description": format!("Run 1 to {MAX_PLAN_STEPS} checked steps. Verifies each expect (and optional from) before continuing; pixel checks prove visible change, not meaning. Stops on first mismatch and never auto-replays. Shapes: {step_shapes}."),
-            "inputSchema": {
-                "type": "object",
-                "properties": plan_props,
                 "required": ["steps"],
                 "additionalProperties": false
             }

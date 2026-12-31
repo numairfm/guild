@@ -166,7 +166,7 @@ struct StoredRef {
 }
 
 /// Persistent ref table + snapshot mirror linking short IDs (`"e1"`, `"e2"`, ...)
-/// from `observe` to plain OS target handles for semantic `act`/`plan` steps.
+/// from `observe` to plain OS target handles for semantic `act` steps.
 ///
 /// Reuses existing refs when an element keeps the same OS handle or structural
 /// signature across re-renders (with a bounded `gone` cache), without holding

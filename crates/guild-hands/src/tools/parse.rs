@@ -1,13 +1,9 @@
-use std::collections::HashSet;
-
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::a11y::{MAX_UI_ACT_TEXT_BYTES, MAX_UI_SNAPSHOT_ELEMENTS, UiActionKind};
 use crate::hands::{ClickButton, MAX_SCROLL_TICKS};
 
 pub const MAX_ACT_STEPS: usize = 16;
-pub const MAX_PLAN_STEPS: usize = 8;
 pub const MAX_WAIT_MS: u64 = 5_000;
 pub const MAX_TIMELINE_EVENTS: usize = 2_000;
 pub const MAX_TIMELINE_DURATION_MS: u64 = 60_000;
@@ -117,20 +113,6 @@ pub struct SemanticTarget {
     pub name: Option<String>,
 }
 
-impl SemanticTarget {
-    pub fn key(&self) -> String {
-        if let Some(r) = &self.ref_id {
-            format!("ref:{r}")
-        } else {
-            format!(
-                "named:{}:{}",
-                self.role.as_deref().unwrap_or("").to_ascii_lowercase(),
-                self.name.as_deref().unwrap_or("").trim().to_ascii_lowercase()
-            )
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepOp {
     Click {
@@ -188,19 +170,6 @@ impl StepOp {
         )
     }
 
-    pub fn is_assignment(&self) -> bool {
-        matches!(
-            self,
-            StepOp::Semantic {
-                kind: UiActionKind::SetText
-                    | UiActionKind::SetValue
-                    | UiActionKind::Toggle
-                    | UiActionKind::Select,
-                ..
-            }
-        )
-    }
-
     pub fn semantic_parts(&self) -> Option<(UiActionKind, &SemanticTarget, Option<&str>)> {
         match self {
             StepOp::Semantic { kind, target, text } => Some((*kind, target, text.as_deref())),
@@ -223,65 +192,6 @@ impl ActArgs {
 
     pub fn needs_pixel_backend(&self) -> bool {
         self.steps.iter().any(StepOp::is_pixel) || self.wants_see()
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct PlanExpect {
-    pub changed: Option<bool>,
-    pub region: Option<(f64, f64, f64, f64)>,
-    pub min_pct: Option<f64>,
-    pub role: Option<String>,
-    pub name: Option<String>,
-    pub value: Option<String>,
-    pub checked: Option<bool>,
-    pub selected: Option<bool>,
-    pub window: Option<String>,
-}
-
-impl PlanExpect {
-    pub fn has_pixel_check(&self) -> bool {
-        self.changed.is_some() || self.region.is_some() || self.min_pct.is_some()
-    }
-
-    pub fn has_semantic_check(&self) -> bool {
-        self.role.is_some()
-            || self.name.is_some()
-            || self.value.is_some()
-            || self.checked.is_some()
-            || self.selected.is_some()
-            || self.window.is_some()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlanStep {
-    pub op: StepOp,
-    pub from: Option<String>,
-    pub expect: Option<PlanExpect>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlanArgs {
-    pub app: Option<String>,
-    pub window: Option<String>,
-    pub steps: Vec<PlanStep>,
-    pub see: Option<bool>,
-}
-
-impl PlanArgs {
-    pub fn wants_see(&self) -> bool {
-        self.see.unwrap_or_else(|| {
-            self.steps.iter().any(|s| {
-                s.op.is_pixel() || s.expect.as_ref().is_some_and(PlanExpect::has_pixel_check)
-            })
-        })
-    }
-
-    pub fn needs_pixel_backend(&self) -> bool {
-        self.steps.iter().any(|s| {
-            s.op.is_pixel() || s.expect.as_ref().is_some_and(PlanExpect::has_pixel_check)
-        }) || self.wants_see()
     }
 }
 
@@ -369,6 +279,18 @@ fn req_non_empty_string(
         return Err(format!("argument '{key}' for {ctx} must be non-empty"));
     }
     Ok(s.to_owned())
+}
+
+fn req_non_blank_string(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<String, String> {
+    let s = req_non_empty_string(obj, key, ctx)?;
+    if s.trim().is_empty() {
+        return Err(format!("argument '{key}' for {ctx} must be non-blank"));
+    }
+    Ok(s)
 }
 
 fn opt_bool(
@@ -513,7 +435,12 @@ fn parse_step_op(
     allow_a11y: bool,
     ctx: &str,
 ) -> Result<StepOp, String> {
-    let op = req_non_empty_string(obj, "op", ctx)?;
+    let op = req_non_empty_string(obj, "op", ctx).map_err(|e| {
+        format!(
+            "{e} (expected one of: {})",
+            step_op_shapes_summary(allow_a11y)
+        )
+    })?;
     let Some(shape) = step_op_shape(&op, allow_a11y) else {
         return Err(format!(
             "unsupported step op '{op}' for {ctx} (expected one of: {})",
@@ -556,7 +483,7 @@ fn parse_step_op_inner(
             text: req_non_empty_string(obj, "text", ctx)?,
         }),
         "key" => Ok(StepOp::Key {
-            combo: req_non_empty_string(obj, "combo", ctx)?,
+            combo: req_non_blank_string(obj, "combo", ctx)?,
         }),
         "wait" => Ok(StepOp::Wait {
             ms: opt_u64_range(obj, "ms", 0, MAX_WAIT_MS, ctx)?
@@ -605,18 +532,12 @@ fn parse_step_op_inner(
     }
 }
 
-fn step_allowed_keys(allow_a11y: bool, include_plan: bool) -> Vec<&'static str> {
+fn step_allowed_keys(allow_a11y: bool) -> Vec<&'static str> {
     let mut keys = vec![
         "op", "x", "y", "x2", "y2", "button", "count", "dx", "dy", "text", "combo", "ms",
     ];
     if allow_a11y {
         keys.extend(["ref", "role", "name"]);
-    }
-    if include_plan {
-        keys.push("expect");
-        if allow_a11y {
-            keys.push("from");
-        }
     }
     keys
 }
@@ -634,7 +555,7 @@ pub fn parse_act_args(args: &Value, allow_a11y: bool) -> Result<ActArgs, String>
             "act 'steps' length must be between 1 and {MAX_ACT_STEPS}"
         ));
     }
-    let allowed = step_allowed_keys(allow_a11y, false);
+    let allowed = step_allowed_keys(allow_a11y);
     let mut steps = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let ctx = format!("act.steps[{i}]");
@@ -647,167 +568,6 @@ pub fn parse_act_args(args: &Value, allow_a11y: bool) -> Result<ActArgs, String>
         steps.push(parse_step_op(step_obj, allow_a11y, &ctx)?);
     }
     Ok(ActArgs { steps, see })
-}
-
-fn parse_plan_expect(val: &Value, allow_a11y: bool, ctx: &str) -> Result<PlanExpect, String> {
-    let obj = require_obj(val, ctx)?;
-    let allowed: &[&str] = if allow_a11y {
-        &[
-            "changed", "region", "min_pct", "role", "name", "value", "checked", "selected", "window",
-        ]
-    } else {
-        &["changed", "region", "min_pct"]
-    };
-    reject_unknown_keys(obj, allowed, ctx)?;
-    let changed = opt_bool(obj, "changed", ctx)?;
-    let region = match obj.get("region") {
-        None => None,
-        Some(v) => Some(parse_region_obj(v, &format!("{ctx}.region"))?),
-    };
-    let min_pct = match obj.get("min_pct") {
-        None => None,
-        Some(v) => {
-            let n = v
-                .as_f64()
-                .ok_or_else(|| format!("argument 'min_pct' for {ctx} must be a number"))?;
-            if !n.is_finite() || !(0.0..=100.0).contains(&n) {
-                return Err(format!(
-                    "argument 'min_pct' for {ctx} must be between 0 and 100"
-                ));
-            }
-            Some(n)
-        }
-    };
-    let (role, name, value, checked, selected, window) = if allow_a11y {
-        (
-            opt_string(obj, "role", ctx)?,
-            opt_string(obj, "name", ctx)?,
-            opt_string(obj, "value", ctx)?,
-            opt_bool(obj, "checked", ctx)?,
-            opt_bool(obj, "selected", ctx)?,
-            opt_string(obj, "window", ctx)?,
-        )
-    } else {
-        (None, None, None, None, None, None)
-    };
-    Ok(PlanExpect {
-        changed,
-        region,
-        min_pct,
-        role,
-        name,
-        value,
-        checked,
-        selected,
-        window,
-    })
-}
-
-pub fn parse_plan_args(args: &Value, allow_a11y: bool) -> Result<PlanArgs, String> {
-    let obj = require_obj(args, "plan")?;
-    let top_allowed: &[&str] = if allow_a11y {
-        &["app", "window", "steps", "see"]
-    } else {
-        &["steps", "see"]
-    };
-    reject_unknown_keys(obj, top_allowed, "plan")?;
-    let app = if allow_a11y {
-        opt_string(obj, "app", "plan")?
-    } else {
-        None
-    };
-    let window = if allow_a11y {
-        opt_string(obj, "window", "plan")?
-    } else {
-        None
-    };
-    let see = opt_bool(obj, "see", "plan")?;
-    let arr = obj
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "plan requires a non-empty 'steps' array".to_owned())?;
-    if arr.is_empty() || arr.len() > MAX_PLAN_STEPS {
-        return Err(format!(
-            "plan 'steps' length must be between 1 and {MAX_PLAN_STEPS}"
-        ));
-    }
-
-    let allowed = step_allowed_keys(allow_a11y, true);
-    let mut steps = Vec::with_capacity(arr.len());
-    let mut assigned_targets: HashSet<String> = HashSet::new();
-    let mut any_check = false;
-
-    for (i, item) in arr.iter().enumerate() {
-        let ctx = format!("plan.steps[{i}]");
-        let step_obj = require_obj(item, &ctx)?;
-        let op_shape = step_obj
-            .get("op")
-            .and_then(Value::as_str)
-            .and_then(|op| step_op_shape(op, allow_a11y));
-        reject_unknown_keys(step_obj, &allowed, &ctx).map_err(|e| with_shape_hint(e, op_shape))?;
-        let op = parse_step_op(step_obj, allow_a11y, &ctx)?;
-        let from = if allow_a11y {
-            opt_string(step_obj, "from", &ctx).map_err(|e| with_shape_hint(e, op_shape))?
-        } else {
-            None
-        };
-        if from.is_some()
-            && !matches!(
-                op,
-                StepOp::Semantic {
-                    kind: UiActionKind::SetText | UiActionKind::SetValue,
-                    ..
-                }
-            )
-        {
-            return Err(with_shape_hint(
-                format!("'from' precondition is only valid on 'set' steps ({ctx})"),
-                op_shape,
-            ));
-        }
-        let expect = match step_obj.get("expect") {
-            None => None,
-            Some(v) => {
-                let exp = parse_plan_expect(v, allow_a11y, &format!("{ctx}.expect"))?;
-                if !exp.has_pixel_check() && !exp.has_semantic_check() {
-                    return Err(format!("{ctx}.expect must include at least one check"));
-                }
-                Some(exp)
-            }
-        };
-        if from.is_some()
-            || expect
-                .as_ref()
-                .is_some_and(|e| e.has_pixel_check() || e.has_semantic_check())
-        {
-            any_check = true;
-        }
-        if op.is_assignment()
-            && let Some((_, target, _)) = op.semantic_parts()
-        {
-            let key = target.key();
-            if !assigned_targets.insert(key.clone()) {
-                return Err(format!(
-                    "duplicate assignment to target '{key}' in plan ({ctx})"
-                ));
-            }
-        }
-        steps.push(PlanStep { op, from, expect });
-    }
-
-    if !any_check {
-        return Err(
-            "plan requires at least one 'expect' or 'from' check; use act for unchecked batches"
-                .to_owned(),
-        );
-    }
-
-    Ok(PlanArgs {
-        app,
-        window,
-        steps,
-        see,
-    })
 }
 
 pub fn parse_timeline_args(args: &Value) -> Result<TimelineArgs, String> {
@@ -839,7 +599,9 @@ pub fn parse_timeline_args(args: &Value) -> Result<TimelineArgs, String> {
             .ok_or_else(|| {
                 with_shape_hint(format!("missing integer argument 'at_ms' for {ctx}"), op_shape)
             })?;
-        let op = req_non_empty_string(ev_obj, "op", &ctx)?;
+        let op = req_non_empty_string(ev_obj, "op", &ctx).map_err(|e| {
+            format!("{e} (expected one of: {})", timeline_op_shapes_summary())
+        })?;
         let Some(shape) = op_shape else {
             return Err(format!(
                 "unsupported timeline op '{op}' for {ctx} (expected one of: {})",
@@ -863,13 +625,13 @@ fn parse_timeline_op_inner(
 ) -> Result<RawTimelineOp, String> {
     match op {
         "key_down" => Ok(RawTimelineOp::KeyDown {
-            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+            combo: req_non_blank_string(ev_obj, "combo", ctx)?,
         }),
         "key_up" => Ok(RawTimelineOp::KeyUp {
-            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+            combo: req_non_blank_string(ev_obj, "combo", ctx)?,
         }),
         "key_tap" => Ok(RawTimelineOp::KeyTap {
-            combo: req_non_empty_string(ev_obj, "combo", ctx)?,
+            combo: req_non_blank_string(ev_obj, "combo", ctx)?,
             hold_ms: opt_u64_range(ev_obj, "hold_ms", 1, MAX_TIMELINE_HOLD_MS, ctx)?
                 .unwrap_or(DEFAULT_TIMELINE_HOLD_MS),
         }),

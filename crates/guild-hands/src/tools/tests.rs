@@ -126,14 +126,14 @@ impl GuiBackend for TimelineBackend {
 }
 
 #[test]
-fn tool_definitions_expose_four_or_five_shape1_verbs() {
+fn tool_definitions_expose_three_or_four_verbs() {
     let off: Vec<String> = tool_definitions_for(false)
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(off, vec!["see", "act", "plan", "timeline"]);
+    assert_eq!(off, vec!["see", "act", "timeline"]);
 
     let on: Vec<String> = tool_definitions_for(true)
         .as_array()
@@ -141,7 +141,7 @@ fn tool_definitions_expose_four_or_five_shape1_verbs() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(on, vec!["observe", "see", "act", "plan", "timeline"]);
+    assert_eq!(on, vec!["observe", "see", "act", "timeline"]);
 
     assert!(is_read_only_gui_tool("see"));
     assert!(!is_read_only_gui_tool("observe"));
@@ -170,17 +170,6 @@ fn strict_arg_parsers_reject_unknown_keys_and_invalid_values() {
     assert!(parse_act_args(&json!({"steps": [{"op": "scroll", "x": 1, "y": 2, "dy": 99}]}), false).is_err());
     assert!(parse_act_args(&json!({"steps": [{"op": "click", "x": 10, "y": 20}, {"op": "type", "text": "hi"}]}), false).is_ok());
 
-    assert!(parse_plan_args(&json!({"steps": [{"op": "click", "x": 10, "y": 20}]}), false).is_err());
-    assert!(parse_plan_args(&json!({
-        "steps": [
-            {"op": "set", "ref": "e1", "text": "a"},
-            {"op": "set", "ref": "e1", "text": "b", "expect": {"value": "b"}}
-        ]
-    }), true).is_err());
-    assert!(parse_plan_args(&json!({
-        "steps": [{"op": "click", "x": 10, "y": 20, "expect": {"region": {"x": 0, "y": 0, "width": 50, "height": 50}, "min_pct": 1.0}}]
-    }), false).is_ok());
-
     assert!(parse_timeline_args(&json!({"events": []})).is_err());
     assert!(parse_timeline_args(&json!({"events": [{"at_ms": 70000, "op": "key_tap", "combo": "a"}]})).is_err());
     assert!(parse_timeline_args(&json!({"events": [{"at_ms": 0, "op": "key_tap", "combo": "a", "hold_ms": 50}]})).is_ok());
@@ -208,44 +197,39 @@ fn assert_no_em_or_en_dash(s: &str) {
 fn tool_descriptions_include_canonical_shapes_and_respect_a11y() {
     let off = tool_definitions_for(false);
     let act_off = find_tool_desc(&off, "act");
-    let plan_off = find_tool_desc(&off, "plan");
     let tl_off = find_tool_desc(&off, "timeline");
 
-    for desc in [&act_off, &plan_off] {
-        for shape in [
-            "click{x,y,button?,count?}",
-            "move{x,y}",
-            "drag{x,y,x2,y2}",
-            "scroll{x,y,dx?,dy?}",
-            "type{text}",
-            "key{combo}",
-            "wait{ms}",
-        ] {
-            assert!(desc.contains(shape), "missing {shape} in {desc}");
-        }
-        for semantic in ["press{", "toggle{", "select{", "focus{", "set{"] {
-            assert!(!desc.contains(semantic), "leaked {semantic} in {desc}");
-        }
-        assert_no_em_or_en_dash(desc);
+    for shape in [
+        "click{x,y,button?,count?}",
+        "move{x,y}",
+        "drag{x,y,x2,y2}",
+        "scroll{x,y,dx?,dy?}",
+        "type{text}",
+        "key{combo}",
+        "wait{ms}",
+    ] {
+        assert!(act_off.contains(shape), "missing {shape} in {act_off}");
     }
+    for semantic in ["press{", "toggle{", "select{", "focus{", "set{"] {
+        assert!(!act_off.contains(semantic), "leaked {semantic} in {act_off}");
+    }
+    assert_no_em_or_en_dash(&act_off);
     assert!(tl_off.contains("key_tap{at_ms,combo,hold_ms?}"), "got {tl_off}");
     assert!(tl_off.contains("pointer_tap{at_ms,x,y,button?,hold_ms?}"), "got {tl_off}");
     assert_no_em_or_en_dash(&tl_off);
 
     let on = tool_definitions_for(true);
-    for name in ["act", "plan"] {
-        let desc = find_tool_desc(&on, name);
-        for shape in [
-            "press{ref|name,role?}",
-            "toggle{ref|name,role?}",
-            "select{ref|name,role?}",
-            "focus{ref|name,role?}",
-            "set{ref|name,role?,text}",
-        ] {
-            assert!(desc.contains(shape), "missing {shape} in {desc}");
-        }
-        assert_no_em_or_en_dash(&desc);
+    let act_on = find_tool_desc(&on, "act");
+    for shape in [
+        "press{ref|name,role?}",
+        "toggle{ref|name,role?}",
+        "select{ref|name,role?}",
+        "focus{ref|name,role?}",
+        "set{ref|name,role?,text}",
+    ] {
+        assert!(act_on.contains(shape), "missing {shape} in {act_on}");
     }
+    assert_no_em_or_en_dash(&act_on);
     for tool in off.as_array().unwrap().iter().chain(on.as_array().unwrap()) {
         assert_no_em_or_en_dash(tool["description"].as_str().unwrap());
     }
@@ -374,39 +358,6 @@ async fn call_tool_handles_see_false_as_ok_instead_of_decode_error() {
 }
 
 #[tokio::test]
-async fn plan_wait_with_pixel_expect_captures_fresh_frame_after_wait() {
-    let f1 = RawFrame::solid_rgba(100, 100, [10, 10, 10, 255]);
-    let f2 = RawFrame::solid_rgba(100, 100, [240, 240, 240, 255]);
-    let backend = TimelineBackend {
-        released: Arc::new(Mutex::new(0)),
-        frames: Arc::new(Mutex::new(vec![f1, f2])),
-        cursor: Arc::new(Mutex::new(None)),
-        delay_ms: 0,
-    };
-    let mut state = HandsSessionState::default();
-    let cancel = CancellationToken::new();
-
-    let out = execute_plan_json(
-        &cancel,
-        Some(&backend),
-        None,
-        None,
-        &mut state,
-        &json!({
-            "steps": [
-                { "op": "wait", "ms": 10, "expect": { "changed": true } }
-            ],
-            "see": false
-        }),
-        &fast_cfg(),
-        false,
-    )
-    .await;
-    assert_eq!(out["status"], "ok", "got {out}");
-    assert_eq!(out["steps_completed"], 1);
-}
-
-#[tokio::test]
 async fn act_wait_and_keyboard_timeline_abort_on_manual_mouse_move() {
     let f1 = RawFrame::solid_rgba(100, 100, [10, 10, 10, 255]);
     let cursor = Arc::new(Mutex::new(Some((10.0, 10.0))));
@@ -495,135 +446,6 @@ async fn act_batches_multiple_steps_and_captures_once_at_end() {
 }
 
 #[tokio::test]
-async fn plan_pixel_region_fails_closed_without_replay_and_returns_screenshot() {
-    let f1 = RawFrame::solid_rgba(100, 100, [10, 10, 10, 255]);
-    let backend = MockGuiHandsBackend::new((100, 100), vec![f1]);
-    let mut state = HandsSessionState::default();
-    let cancel = CancellationToken::new();
-
-    let out = execute_plan_json(
-        &cancel,
-        Some(&backend),
-        None,
-        None,
-        &mut state,
-        &json!({
-            "steps": [
-                {
-                    "op": "click",
-                    "x": 10,
-                    "y": 10,
-                    "expect": {
-                        "region": { "x": 0, "y": 0, "width": 40, "height": 40 },
-                        "min_pct": 5.0
-                    }
-                },
-                { "op": "click", "x": 50, "y": 50 }
-            ]
-        }),
-        &fast_cfg(),
-        false,
-    )
-    .await;
-    assert_eq!(out["status"], "failed");
-    assert_eq!(out["phase"], "verify");
-    assert_eq!(out["failed_step"], 1);
-    assert_eq!(out["steps_completed"], 0);
-    assert_eq!(out["may_have_run"], true);
-    assert!(out["image_base64"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(backend.recorded_events().len(), 1);
-}
-
-#[tokio::test]
-async fn plan_semantic_skips_satisfied_and_refuses_double_submit() {
-    let mock = MockA11yBackend::new(
-        Some(RawWindowCandidate {
-            app: "settings".into(),
-            title: "Settings".into(),
-            role: "frame".into(),
-            screen_bounds: RectPx { x: 0, y: 0, width: 800, height: 600 },
-            window_bounds: RectPx { x: 0, y: 0, width: 800, height: 600 },
-            active: true,
-            showing: true,
-            visible: true,
-        }),
-        vec![
-            RawUiElement {
-                role: UiRole::Checkbox,
-                name: "Wrap".into(),
-                depth: 0,
-                screen_bounds: RectPx { x: 10, y: 10, width: 20, height: 20 },
-                actions: vec![UiActionKind::Toggle],
-                value: None,
-                checked: Some(true),
-                selected: None,
-                expanded: None,
-                enabled: true,
-                focused: false,
-                handle: A11yTargetHandle::Mock("wrap".into()),
-            },
-            RawUiElement {
-                role: UiRole::Button,
-                name: "Save".into(),
-                depth: 0,
-                screen_bounds: RectPx { x: 10, y: 40, width: 80, height: 30 },
-                actions: vec![UiActionKind::Press],
-                value: None,
-                checked: None,
-                selected: None,
-                expanded: None,
-                enabled: true,
-                focused: false,
-                handle: A11yTargetHandle::Mock("save".into()),
-            },
-            RawUiElement {
-                role: UiRole::Text,
-                name: "Saved".into(),
-                depth: 0,
-                screen_bounds: RectPx { x: 10, y: 80, width: 80, height: 20 },
-                actions: vec![],
-                value: None,
-                checked: None,
-                selected: None,
-                expanded: None,
-                enabled: true,
-                focused: false,
-                handle: A11yTargetHandle::Mock("saved-lbl".into()),
-            },
-        ],
-        Some((1920, 1080)),
-    );
-    let mut a11y_session = A11ySession::new();
-    let mut state = HandsSessionState::default();
-    let cancel = CancellationToken::new();
-
-    let out = execute_plan_json(
-        &cancel,
-        None,
-        Some(&mock),
-        Some(&mut a11y_session),
-        &mut state,
-        &json!({
-            "app": "settings",
-            "steps": [
-                { "op": "toggle", "role": "checkbox", "name": "Wrap", "expect": { "checked": true } },
-                { "op": "press", "role": "button", "name": "Save", "expect": { "role": "text", "name": "Saved" } }
-            ]
-        }),
-        &fast_cfg(),
-        true,
-    )
-    .await;
-    assert_eq!(out["status"], "failed");
-    assert_eq!(out["phase"], "precondition");
-    assert_eq!(out["steps_skipped"], 1);
-    assert_eq!(out["steps_completed"], 1);
-    assert_eq!(out["failed_step"], 2);
-    assert_eq!(out["may_have_run"], false);
-    assert!(mock.recorded_actions().is_empty());
-}
-
-#[tokio::test]
 async fn timeline_releases_all_on_cancel_and_reports_summary() {
     let released = Arc::new(Mutex::new(0));
     let backend = TimelineBackend {
@@ -699,7 +521,7 @@ async fn act_cancel_clears_expected_cursor() {
 }
 
 #[tokio::test]
-async fn semantic_step_cancel_clears_expected_cursor_in_act_and_plan() {
+async fn semantic_step_cancel_clears_expected_cursor_in_act() {
     use crate::a11y::{A11yBackend, UiActRequest, UiActResult, UiActStatus, UiSnapshotOptions, UiSnapshotResult};
 
     struct CancelOnActBackend {
@@ -787,80 +609,14 @@ async fn semantic_step_cancel_clears_expected_cursor_in_act_and_plan() {
         true,
     )
     .await;
-    assert_eq!(act_out["status"], "failed", "got {act_out}");
+    assert_eq!(act_out["status"], "aborted_by_user", "got {act_out}");
+    assert_eq!(act_out["reason"], "cancelled", "got {act_out}");
     assert!(act_cancel.is_cancelled());
     assert_eq!(act_state.expected_cursor, None);
-
-    // plan path
-    let plan_mock = make_mock();
-    let mut plan_sess = A11ySession::new();
-    let plan_cancel = CancellationToken::new();
-    let mut plan_state = HandsSessionState {
-        expected_cursor: Some((70.0, 80.0)),
-        ..HandsSessionState::default()
-    };
-    let plan_out = execute_plan_json(
-        &plan_cancel,
-        None,
-        Some(&plan_mock),
-        Some(&mut plan_sess),
-        &mut plan_state,
-        &json!({
-            "app": "settings",
-            "steps": [
-                { "op": "press", "role": "button", "name": "Apply", "expect": { "role": "text", "name": "Done" } }
-            ]
-        }),
-        &fast_cfg(),
-        true,
-    )
-    .await;
-    assert_eq!(plan_out["status"], "failed", "got {plan_out}");
-    assert!(plan_cancel.is_cancelled());
-    assert_eq!(plan_state.expected_cursor, None);
 }
 
 #[tokio::test]
-async fn plan_pixel_verify_failure_omits_changed_and_changed_pct_but_keeps_observed() {
-    let f1 = RawFrame::solid_rgba(100, 100, [10, 10, 10, 255]);
-    let f2 = RawFrame::solid_rgba(100, 100, [240, 240, 240, 255]);
-    let backend = MockGuiHandsBackend::new((100, 100), vec![f1, f2]);
-    let mut state = HandsSessionState::default();
-    let cancel = CancellationToken::new();
-
-    let out = execute_plan_json(
-        &cancel,
-        Some(&backend),
-        None,
-        None,
-        &mut state,
-        &json!({
-            "steps": [
-                {
-                    "op": "click",
-                    "x": 10,
-                    "y": 10,
-                    "expect": { "changed": false }
-                }
-            ]
-        }),
-        &fast_cfg(),
-        false,
-    )
-    .await;
-    assert_eq!(out["status"], "failed", "got {out}");
-    assert_eq!(out["phase"], "verify");
-    assert_eq!(out["may_have_run"], true);
-    assert_eq!(out["observed_changed_pct"], 100.0);
-    assert!(out.get("changed").is_none(), "unexpected changed field in {out}");
-    assert!(
-        out.get("changed_pct").is_none(),
-        "unexpected changed_pct field in {out}"
-    );
-}
-
-#[tokio::test]
-async fn semantic_step_ok_while_cancelled_clears_expected_cursor_in_act_and_plan() {
+async fn semantic_step_ok_while_cancelled_clears_expected_cursor_in_act() {
     use crate::a11y::{A11yBackend, UiActRequest, UiActResult, UiActStatus, UiSnapshotOptions, UiSnapshotResult};
 
     struct CancelWithOkBackend {
@@ -939,73 +695,101 @@ async fn semantic_step_ok_while_cancelled_clears_expected_cursor_in_act_and_plan
         expected_cursor: Some((50.0, 60.0)),
         ..HandsSessionState::default()
     };
-    let _ = execute_act_json(
+    let act_out = execute_act_json(
         &act_cancel,
         None,
         Some(&act_mock),
         Some(&mut act_sess),
         &mut act_state,
-        &json!({ "steps": [{ "op": "press", "role": "button", "name": "Apply" }] }),
+        &json!({ "steps": [{ "op": "press", "role": "button", "name": "Apply" }], "see": false }),
         &fast_cfg(),
         true,
     )
     .await;
+    assert_eq!(act_out["status"], "aborted_by_user", "got {act_out}");
+    assert_eq!(act_out["reason"], "cancelled", "got {act_out}");
+    assert_eq!(act_out["steps_completed"], 0, "got {act_out}");
+    assert_eq!(act_out["failed_step"], 1, "got {act_out}");
+    assert_eq!(act_out["may_have_run"], true, "got {act_out}");
     assert!(act_cancel.is_cancelled());
     assert_eq!(act_state.expected_cursor, None);
+}
 
-    // plan path
-    let plan_mock = make_mock();
-    let mut plan_sess = A11ySession::new();
-    let plan_cancel = CancellationToken::new();
-    let mut plan_state = HandsSessionState {
-        expected_cursor: Some((70.0, 80.0)),
-        ..HandsSessionState::default()
-    };
-    let _ = execute_plan_json(
-        &plan_cancel,
+#[tokio::test]
+async fn parse_rejects_whitespace_combo_before_any_step_runs_and_missing_op_lists_shapes() {
+    assert!(
+        parse_act_args(&json!({ "steps": [{ "op": "key", "combo": "   " }] }), false).is_err(),
+        "whitespace-only combo in act must be rejected"
+    );
+    assert!(
+        parse_timeline_args(&json!({ "events": [{ "at_ms": 0, "op": "key_tap", "combo": "   " }] })).is_err(),
+        "whitespace-only combo in timeline must be rejected"
+    );
+    assert!(
+        parse_timeline_args(&json!({ "events": [{ "at_ms": 0, "op": "key_down", "combo": "\t\n" }] })).is_err(),
+        "whitespace-only combo in timeline key_down must be rejected"
+    );
+
+    let backend = MockGuiHandsBackend::new(
+        (100, 100),
+        vec![RawFrame::solid_rgba(100, 100, [10, 10, 10, 255])],
+    );
+    let mut state = HandsSessionState::default();
+    let cancel = CancellationToken::new();
+    let out = execute_act_json(
+        &cancel,
+        Some(&backend),
         None,
-        Some(&plan_mock),
-        Some(&mut plan_sess),
-        &mut plan_state,
+        None,
+        &mut state,
         &json!({
-            "app": "settings",
             "steps": [
-                { "op": "press", "role": "button", "name": "Apply", "expect": { "role": "text", "name": "Done" } }
+                { "op": "click", "x": 10, "y": 10 },
+                { "op": "key", "combo": "   " }
             ]
         }),
         &fast_cfg(),
-        true,
+        false,
     )
     .await;
-    assert!(plan_cancel.is_cancelled());
-    assert_eq!(plan_state.expected_cursor, None);
+    assert_eq!(out["status"], "invalid_argument", "got {out}");
+    assert!(
+        backend.recorded_events().is_empty(),
+        "invalid combo in step 2 must not execute step 1"
+    );
+
+    let missing_op = parse_act_args(&json!({ "steps": [{}] }), false).unwrap_err();
+    assert!(
+        missing_op.contains("click{x,y,button?,count?}") && missing_op.contains("wait{ms}"),
+        "missing op error must include valid shapes: {missing_op}"
+    );
+    let non_string_op = parse_act_args(&json!({ "steps": [{ "op": 123 }] }), true).unwrap_err();
+    assert!(
+        non_string_op.contains("press{ref|name,role?}"),
+        "non-string op error must include valid shapes: {non_string_op}"
+    );
+    let missing_tl_op =
+        parse_timeline_args(&json!({ "events": [{ "at_ms": 0 }] })).unwrap_err();
+    assert!(
+        missing_tl_op.contains("key_tap{at_ms,combo,hold_ms?}"),
+        "missing timeline op error must include valid shapes: {missing_tl_op}"
+    );
+
+    let defs = tool_definitions_for(true);
+    let act_def = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "act")
+        .expect("act tool");
+    assert_eq!(
+        act_def["inputSchema"]["properties"]["steps"]["items"]["properties"]["ref"]["minLength"],
+        1
+    );
 }
 
 #[test]
 fn parse_and_schema_regressions() {
-    // Empty expect object must be rejected.
-    let err = parse_plan_args(
-        &json!({ "steps": [{ "op": "click", "x": 1, "y": 2, "expect": {} }] }),
-        true,
-    )
-    .unwrap_err();
-    assert!(err.contains("at least one check"), "got: {err}");
-
-    // Non-set `from` error and non-string `from` error must include `(expected: ...)`.
-    let from_op_err = parse_plan_args(
-        &json!({ "steps": [{ "op": "press", "name": "Go", "from": "old" }] }),
-        true,
-    )
-    .unwrap_err();
-    assert!(from_op_err.contains("(expected: press{ref|name,role?})"), "got: {from_op_err}");
-
-    let from_type_err = parse_plan_args(
-        &json!({ "steps": [{ "op": "set", "name": "Field", "text": "new", "from": 42 }] }),
-        true,
-    )
-    .unwrap_err();
-    assert!(from_type_err.contains("(expected: set{ref|name,role?,text})"), "got: {from_type_err}");
-
     // `key_down` with `hold_ms: 0` must succeed (not emit a contradictory hold_ms range error).
     let tl = parse_timeline_args(&json!({
         "events": [{ "at_ms": 0, "op": "key_down", "combo": "a", "hold_ms": 0 }]

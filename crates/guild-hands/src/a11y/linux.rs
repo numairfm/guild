@@ -602,7 +602,7 @@ async fn run_snapshot(
 
     let hint = if !bounds_reliable {
         Some(
-            "Floating Wayland window bounds omitted; use semantic steps in act or plan to interact."
+            "Floating Wayland window bounds omitted; use semantic steps in act to interact."
                 .into(),
         )
     } else {

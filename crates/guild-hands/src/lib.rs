@@ -35,12 +35,11 @@ pub use hands::{
     execute_gui_action_with_capture,
 };
 pub use tools::{
-    ActArgs, ObserveArgs, PlanArgs, PlanExpect, PlanStep, RawTimelineEvent, RawTimelineOp,
-    SeeArgs, SemanticTarget, StepOp, TimelineArgs, call_tool, execute_act_json,
-    execute_parsed_act_json, execute_parsed_plan_json, execute_plan_json, execute_see,
+    ActArgs, ObserveArgs, RawTimelineEvent, RawTimelineOp, SeeArgs, SemanticTarget, StepOp,
+    TimelineArgs, call_tool, execute_act_json, execute_parsed_act_json, execute_see,
     execute_timeline_json, is_a11y_tool, is_read_only_gui_tool, is_untrusted_content_tool,
-    parse_act_args, parse_observe_args, parse_plan_args, parse_see_args, parse_see_region,
-    parse_timeline_args, tool_definitions, tool_definitions_for,
+    parse_act_args, parse_observe_args, parse_see_args, parse_see_region, parse_timeline_args,
+    tool_definitions, tool_definitions_for,
 };
 #[cfg(target_os = "linux")]
 pub use wayland::{ScreenReader, WaylandPortalBackend};
